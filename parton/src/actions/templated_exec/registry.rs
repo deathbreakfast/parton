@@ -78,7 +78,21 @@ pub(crate) fn promote_exec_argv(
         | TemplatedExecId::ChRotatePassword
         | TemplatedExecId::NatsAuthReload
         | TemplatedExecId::PgLogicalDump
-        | TemplatedExecId::PgLogicalRestore => Vec::new(),
+        | TemplatedExecId::PgLogicalRestore
+        | TemplatedExecId::PgShardCatalogCheck
+        | TemplatedExecId::PgShardRangeCopy
+        | TemplatedExecId::PgShardRangeDigest
+        | TemplatedExecId::PgShardTableRows
+        | TemplatedExecId::PgShardFenceSet
+        | TemplatedExecId::PgShardFenceLift
+        | TemplatedExecId::PgShardSourceRangeDelete
+        | TemplatedExecId::ChShardCatalogCheck
+        | TemplatedExecId::ChShardRangeCopy
+        | TemplatedExecId::ChShardRangeDigest
+        | TemplatedExecId::ChShardTableRows
+        | TemplatedExecId::ChShardFenceSet
+        | TemplatedExecId::ChShardFenceLift
+        | TemplatedExecId::ChShardSourceRangeDelete => Vec::new(),
     }
 }
 
@@ -195,6 +209,20 @@ fn promote_success_message(id: TemplatedExecId) -> &'static str {
         TemplatedExecId::NatsAuthReload => "nats_auth_reload ok",
         TemplatedExecId::PgLogicalDump => "pg_logical_dump ok",
         TemplatedExecId::PgLogicalRestore => "pg_logical_restore ok",
+        TemplatedExecId::PgShardCatalogCheck => "pg_shard_catalog_check ok",
+        TemplatedExecId::PgShardRangeCopy => "pg_shard_range_copy ok",
+        TemplatedExecId::PgShardRangeDigest => "pg_shard_range_digest ok",
+        TemplatedExecId::PgShardTableRows => "pg_shard_table_rows ok",
+        TemplatedExecId::PgShardFenceSet => "pg_shard_fence_set ok",
+        TemplatedExecId::PgShardFenceLift => "pg_shard_fence_lift ok",
+        TemplatedExecId::PgShardSourceRangeDelete => "pg_shard_source_range_delete ok",
+        TemplatedExecId::ChShardCatalogCheck => "ch_shard_catalog_check ok",
+        TemplatedExecId::ChShardRangeCopy => "ch_shard_range_copy ok",
+        TemplatedExecId::ChShardRangeDigest => "ch_shard_range_digest ok",
+        TemplatedExecId::ChShardTableRows => "ch_shard_table_rows ok",
+        TemplatedExecId::ChShardFenceSet => "ch_shard_fence_set ok",
+        TemplatedExecId::ChShardFenceLift => "ch_shard_fence_lift ok",
+        TemplatedExecId::ChShardSourceRangeDelete => "ch_shard_source_range_delete ok",
     }
 }
 
@@ -290,6 +318,20 @@ fn classify_promote_failure(id: TemplatedExecId, lower: &str) -> (bool, &'static
         TemplatedExecId::NatsAuthReload => (false, "nats_auth_reload failed"),
         TemplatedExecId::PgLogicalDump => (false, "pg_logical_dump failed"),
         TemplatedExecId::PgLogicalRestore => (false, "pg_logical_restore failed"),
+        TemplatedExecId::PgShardCatalogCheck => (false, "pg_shard_catalog_check failed"),
+        TemplatedExecId::PgShardRangeCopy => (false, "pg_shard_range_copy failed"),
+        TemplatedExecId::PgShardRangeDigest => (false, "pg_shard_range_digest failed"),
+        TemplatedExecId::PgShardTableRows => (false, "pg_shard_table_rows failed"),
+        TemplatedExecId::PgShardFenceSet => (false, "pg_shard_fence_set failed"),
+        TemplatedExecId::PgShardFenceLift => (false, "pg_shard_fence_lift failed"),
+        TemplatedExecId::PgShardSourceRangeDelete => (false, "pg_shard_source_range_delete failed"),
+        TemplatedExecId::ChShardCatalogCheck => (false, "ch_shard_catalog_check failed"),
+        TemplatedExecId::ChShardRangeCopy => (false, "ch_shard_range_copy failed"),
+        TemplatedExecId::ChShardRangeDigest => (false, "ch_shard_range_digest failed"),
+        TemplatedExecId::ChShardTableRows => (false, "ch_shard_table_rows failed"),
+        TemplatedExecId::ChShardFenceSet => (false, "ch_shard_fence_set failed"),
+        TemplatedExecId::ChShardFenceLift => (false, "ch_shard_fence_lift failed"),
+        TemplatedExecId::ChShardSourceRangeDelete => (false, "ch_shard_source_range_delete failed"),
     }
 }
 
@@ -488,6 +530,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisReplicaof, &p);
         assert_eq!(&args[2..], ["redis-cli", "REPLICAOF", "10.0.0.5", "6379"]);
@@ -506,6 +549,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMeet, &p);
         assert_eq!(
@@ -526,6 +570,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSlotsAssign, &p);
@@ -547,6 +592,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMigrate, &p);
         assert_eq!(
@@ -574,6 +620,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMyId, &p);
         assert_eq!(&args[2..], ["redis-cli", "CLUSTER", "MYID"]);
@@ -591,6 +638,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSetslotImporting, &p);
@@ -619,6 +667,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = pg_basebackup_argv("pg-1", &p, None);
         assert!(args.iter().any(|a| a == "pg_basebackup"));

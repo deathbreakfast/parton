@@ -87,6 +87,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = clickhouse_peer_argv("ch-src", &p, CREATE_TABLE_SQL);
         assert_eq!(args[0], "exec");
@@ -109,6 +110,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = clickhouse_remote_insert_argv("ch-src", &p);
         assert_eq!(args[0], "exec");

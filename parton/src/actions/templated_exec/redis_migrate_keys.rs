@@ -127,6 +127,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = migrate_keys_argv("redis-1", &p, &["a".into(), "b".into()]);
         assert!(args.iter().any(|a| a == "MIGRATE"));

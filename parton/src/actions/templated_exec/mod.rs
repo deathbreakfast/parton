@@ -9,6 +9,15 @@
 //! and sharded templates run `mongosh --eval` scripts. `ClickHouse` distributed / Keeper quorum
 //! templates apply remote-server and quorum configuration inside the container.
 //!
+//! Manifest-driven shard templates (`PgShard*` / `ChShard*`) work on one table named by
+//! [`ShardTableRef`](crate::ShardTableRef) and, except the catalog check and row count, one
+//! [`ShardKeyRangeParam`](crate::ShardKeyRangeParam). They check the catalog, copy a key range to
+//! a peer (replacing what the peer holds there), digest a range on both sides, count a table's
+//! rows, set and lift a write fence, and delete a moved range from the source. Hash ranges use
+//! plain modulo, `((key % modulus) + modulus) % modulus`, with no seed
+//! ([`shard_hash_bucket`](crate::shard_hash_bucket)). Sequential keys spread evenly, but keys that
+//! cluster or share a stride with the modulus can fill some buckets far more than others.
+//!
 //! Credential-rotation templates ([`TemplatedExecId::PgRotatePassword`],
 //! [`TemplatedExecId::RedisRotatePassword`], [`TemplatedExecId::MongoChangeUserPassword`],
 //! [`TemplatedExecId::ChRotatePassword`], [`TemplatedExecId::NatsAuthReload`]) change the password
@@ -138,6 +147,36 @@
 //! let _ = copy;
 //! ```
 //!
+//! Copy one hash bucket of a manifest table to a Postgres peer, then compare both sides:
+//!
+//! ```no_run
+//! use parton::{
+//!     ShardKeyRangeParam, ShardTableRef, TemplatedExecId, TemplatedExecParams, TemplatedExecSpec,
+//! };
+//!
+//! let params = TemplatedExecParams {
+//!     primary_host: "10.0.0.2".into(),
+//!     primary_port: 5432,
+//!     shard_table: Some(ShardTableRef {
+//!         schema: "public".into(),
+//!         table: "invoices".into(),
+//!         key_column: "tenant_id".into(),
+//!     }),
+//!     key_range: Some(ShardKeyRangeParam::Hash { modulus: 4, remainder: 3 }),
+//!     ..Default::default()
+//! };
+//! let copy = TemplatedExecSpec {
+//!     template: TemplatedExecId::PgShardRangeCopy,
+//!     params: params.clone(),
+//! };
+//! // The response payload carries `source` and `dest`, each `{ rows, key_checksum }`.
+//! let digest = TemplatedExecSpec {
+//!     template: TemplatedExecId::PgShardRangeDigest,
+//!     params,
+//! };
+//! let _ = (copy, digest);
+//! ```
+//!
 //! Rotate a Postgres primary's `nucleus` / `nucleus_repl` password. The control plane resolves
 //! the Neutrino refs at claim time; the request carries only the resolved secret env:
 //!
@@ -177,16 +216,19 @@
 
 mod clickhouse_bulk_copy;
 mod clickhouse_rmt;
+mod clickhouse_shard_range;
 mod credential_rotate;
 mod mongodb_rs;
 mod mongodb_sharded;
 mod object_transfer;
 mod postgres_bulk_copy;
 mod postgres_logical;
+mod postgres_shard_range;
 mod postgres_standby;
 mod redis_migrate_keys;
 mod registry;
 mod runner;
+mod shard_sql;
 
 use super::types::{
     ContainerActionKind, ContainerActionRequest, ContainerActionResponse, TemplatedExecId,
@@ -204,6 +246,7 @@ use postgres_standby::{run_standby_bootstrap, run_standby_follow};
 use redis_migrate_keys::run_migrate_slot_keys;
 use registry::{classify_promote_outcome, promote_exec_argv, redis_templated_exec_argv};
 use runner::{DockerCliRunner, ProcessDockerCliRunner};
+use shard_sql::run_shard_exec;
 
 /// Execute templated exec with an injectable runner (unit tests).
 pub(crate) fn run_templated_exec_with(
@@ -294,6 +337,22 @@ fn dispatch_templated_exec(
         }
         TemplatedExecId::PgLogicalRestore => {
             run_pg_logical_restore(container_ref, params, runner, transfer)?
+        }
+        TemplatedExecId::PgShardCatalogCheck
+        | TemplatedExecId::PgShardRangeCopy
+        | TemplatedExecId::PgShardRangeDigest
+        | TemplatedExecId::PgShardTableRows
+        | TemplatedExecId::PgShardFenceSet
+        | TemplatedExecId::PgShardFenceLift
+        | TemplatedExecId::PgShardSourceRangeDelete
+        | TemplatedExecId::ChShardCatalogCheck
+        | TemplatedExecId::ChShardRangeCopy
+        | TemplatedExecId::ChShardRangeDigest
+        | TemplatedExecId::ChShardTableRows
+        | TemplatedExecId::ChShardFenceSet
+        | TemplatedExecId::ChShardFenceLift
+        | TemplatedExecId::ChShardSourceRangeDelete => {
+            run_shard_exec(container_ref, template, params, runner)?
         }
         TemplatedExecId::PgRotatePassword
         | TemplatedExecId::RedisRotatePassword
@@ -514,3 +573,7 @@ mod tests;
 #[cfg(test)]
 #[path = "credential_rotate_tests.rs"]
 mod credential_rotate_tests;
+
+#[cfg(test)]
+#[path = "shard_tests.rs"]
+mod shard_tests;
