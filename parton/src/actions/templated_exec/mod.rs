@@ -12,9 +12,15 @@
 //! Credential-rotation templates ([`TemplatedExecId::PgRotatePassword`],
 //! [`TemplatedExecId::RedisRotatePassword`], [`TemplatedExecId::MongoChangeUserPassword`],
 //! [`TemplatedExecId::ChRotatePassword`], [`TemplatedExecId::NatsAuthReload`]) change the password
-//! a running engine accepts. They are the only templates that take `secret_env_vars`, and only
-//! the names [`TemplatedExecId::rotation_secret_env`] allows. Parton hands the values to
+//! a running engine accepts. Apart from the Postgres standby templates, they are the only
+//! templates that take `secret_env_vars`, and only the names
+//! [`TemplatedExecId::rotation_secret_env`] allows. Parton hands the values to
 //! `docker exec --env-file` through a short-lived `0600` file, so they never reach argv.
+//!
+//! [`TemplatedExecId::PgStandbyBootstrap`] and [`TemplatedExecId::PgStandbyFollow`] accept an
+//! optional `PGPASSWORD` secret env var. When present, it reaches the `pg_basebackup` /
+//! `pg_rewind` helper containers through `docker run --env-file` and `--no-password` is dropped,
+//! so a standby can authenticate to a password-only primary.
 //!
 //! The control plane / orchestrator owns role swap and reconcile orchestration; deploy,
 //! [`GrowFs`](crate::GrowFsSpec), and diagnostic action kinds live in sibling modules.
@@ -193,7 +199,7 @@ pub(crate) fn run_templated_exec_with(
         "templated_exec starting"
     );
 
-    // Only rotation templates get past the allowlist with secret env; the file is removed on drop.
+    // Only rotation and standby templates get past the allowlist with secret env; the file is removed on drop.
     let env_file = if request.secret_env_vars.is_empty() {
         None
     } else {
@@ -402,7 +408,8 @@ fn dispatch_templated_exec(
             )
         }
         TemplatedExecId::PgStandbyBootstrap => {
-            let (success, message, output) = run_standby_bootstrap(container_ref, params, runner)?;
+            let (success, message, output) =
+                run_standby_bootstrap(container_ref, params, env_file, runner)?;
             (
                 success,
                 message,
@@ -413,7 +420,8 @@ fn dispatch_templated_exec(
             )
         }
         TemplatedExecId::PgStandbyFollow => {
-            let (success, message, output) = run_standby_follow(container_ref, params, runner)?;
+            let (success, message, output) =
+                run_standby_follow(container_ref, params, env_file, runner)?;
             (
                 success,
                 message,

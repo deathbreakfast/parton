@@ -437,3 +437,129 @@ fn rotation_templates_round_trip_wire_labels() {
         serde_json::from_value(serde_json::json!("pg_alter_role_free_text"));
     assert!(unknown.is_err());
 }
+
+const REPL_PW: &str = "r3pl-S3ntinel $x#\"'";
+
+fn standby_request(template: TemplatedExecId, vars: Vec<SecretEnvVar>) -> ContainerActionRequest {
+    let mut req = request(template, vars);
+    req.templated_exec = Some(TemplatedExecSpec {
+        template,
+        params: TemplatedExecParams {
+            primary_host: "10.0.0.5".into(),
+            primary_port: 5432,
+            user: "nucleus_repl".into(),
+            ..Default::default()
+        },
+    });
+    req
+}
+
+#[test]
+fn standby_templates_pass_pgpassword_to_helper_and_drop_no_password() {
+    for template in [
+        TemplatedExecId::PgStandbyBootstrap,
+        TemplatedExecId::PgStandbyFollow,
+    ] {
+        let runner = EnvFileRunner::new(true, "OK", "");
+        let req = standby_request(template, vec![secret("PGPASSWORD", REPL_PW)]);
+        let resp = run_templated_exec_with(&req, &runner).expect("runs");
+        assert!(resp.success, "{template:?}");
+        let seen = runner.seen.borrow();
+        let helper = seen
+            .iter()
+            .find(|a| a.iter().any(|x| x == "pg_basebackup" || x == "pg_rewind"))
+            .expect("helper ran");
+        assert!(helper.iter().any(|a| a == "--env-file"));
+        assert!(!helper.iter().any(|a| a == "--no-password"));
+        assert!(
+            !seen.iter().flatten().any(|a| a.contains(REPL_PW)),
+            "password in argv"
+        );
+        assert!(!resp.message.contains(REPL_PW));
+        let files = runner.env_files.borrow();
+        assert!(!files.is_empty());
+        for (path, contents) in files.iter() {
+            assert_eq!(contents, &format!("PGPASSWORD={REPL_PW}\n"));
+            assert!(!std::path::Path::new(path).exists(), "env file left behind");
+        }
+    }
+}
+
+/// Succeeds on every docker call except `pg_rewind`, so follow falls back to basebackup.
+struct RewindFailsRunner {
+    seen: RefCell<Vec<Vec<String>>>,
+}
+
+impl DockerCliRunner for RewindFailsRunner {
+    fn run(&self, args: &[String]) -> anyhow::Result<CommandOutput> {
+        self.seen.borrow_mut().push(args.to_vec());
+        Ok(CommandOutput {
+            status_success: !args.iter().any(|a| a == "pg_rewind"),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn standby_follow_fallback_basebackup_also_gets_env_file() {
+    let runner = RewindFailsRunner {
+        seen: RefCell::new(vec![]),
+    };
+    let req = standby_request(
+        TemplatedExecId::PgStandbyFollow,
+        vec![secret("PGPASSWORD", REPL_PW)],
+    );
+    let resp = run_templated_exec_with(&req, &runner).expect("runs");
+    assert!(resp.success);
+    let seen = runner.seen.borrow();
+    for helper in ["pg_rewind", "pg_basebackup"] {
+        let args = seen
+            .iter()
+            .find(|a| a.iter().any(|x| x == helper))
+            .unwrap_or_else(|| panic!("{helper} did not run"));
+        assert!(args.iter().any(|a| a == "--env-file"), "{helper}");
+        assert!(!args.iter().any(|a| a == "--no-password"), "{helper}");
+    }
+}
+
+#[test]
+fn standby_templates_without_secret_keep_no_password() {
+    let runner = EnvFileRunner::new(true, "OK", "");
+    let req = standby_request(TemplatedExecId::PgStandbyBootstrap, vec![]);
+    run_templated_exec_with(&req, &runner).expect("runs");
+    let seen = runner.seen.borrow();
+    let helper = seen
+        .iter()
+        .find(|a| a.iter().any(|x| x == "pg_basebackup"))
+        .expect("helper ran");
+    assert!(helper.iter().any(|a| a == "--no-password"));
+    assert!(!helper.iter().any(|a| a == "--env-file"));
+    assert!(runner.env_files.borrow().is_empty());
+}
+
+#[test]
+fn standby_templates_reject_bad_secret_env() {
+    for template in [
+        TemplatedExecId::PgStandbyBootstrap,
+        TemplatedExecId::PgStandbyFollow,
+    ] {
+        let want = |vars, msg| {
+            let runner = EnvFileRunner::new(true, "OK", "");
+            let err =
+                run_templated_exec_with(&standby_request(template, vars), &runner).expect_err(msg);
+            assert!(err.to_string().contains(msg), "{template:?}: {err}");
+            assert!(!err.to_string().contains(REPL_PW));
+            assert!(runner.seen.borrow().is_empty(), "docker must not run");
+        };
+        want(
+            vec![secret(ROTATE_NEW_PASSWORD_ENV, REPL_PW)],
+            "secret_env_name_not_allowed",
+        );
+        want(vec![secret("PGPASSWORD", "")], "secret_env_empty");
+        want(
+            vec![secret("PGPASSWORD", REPL_PW), secret("PGPASSWORD", REPL_PW)],
+            "secret_env_duplicate",
+        );
+    }
+}

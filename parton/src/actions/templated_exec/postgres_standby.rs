@@ -1,4 +1,9 @@
 //! Multi-step Postgres standby bootstrap / follow sequences.
+//!
+//! An optional `env_file` (the request's secret env, `PGPASSWORD`) goes to every helper
+//! container so the standby can authenticate to a password-only primary.
+
+use std::path::Path;
 
 use super::super::types::{TemplatedExecId, ValidatedTemplatedExecParams};
 use super::registry::{
@@ -11,6 +16,7 @@ use super::runner::{CommandOutput, DockerCliRunner};
 pub(crate) fn run_standby_bootstrap(
     container_ref: &str,
     params: &ValidatedTemplatedExecParams,
+    env_file: Option<&Path>,
     runner: &dyn DockerCliRunner,
 ) -> anyhow::Result<(bool, &'static str, CommandOutput)> {
     let stop = runner.run(&docker_stop_argv(container_ref))?;
@@ -20,7 +26,7 @@ pub(crate) fn run_standby_bootstrap(
     if !clear.status_success {
         return Ok((false, "pg_standby_bootstrap failed", clear));
     }
-    let backup = runner.run(&pg_basebackup_argv(container_ref, params))?;
+    let backup = runner.run(&pg_basebackup_argv(container_ref, params, env_file))?;
     if !backup.status_success {
         return Ok((false, "pg_standby_bootstrap failed", backup));
     }
@@ -37,16 +43,17 @@ pub(crate) fn run_standby_bootstrap(
 pub(crate) fn run_standby_follow(
     container_ref: &str,
     params: &ValidatedTemplatedExecParams,
+    env_file: Option<&Path>,
     runner: &dyn DockerCliRunner,
 ) -> anyhow::Result<(bool, &'static str, CommandOutput)> {
     let _ = runner.run(&docker_stop_argv(container_ref))?;
-    let rewind = runner.run(&pg_rewind_argv(container_ref, params))?;
+    let rewind = runner.run(&pg_rewind_argv(container_ref, params, env_file))?;
     if !rewind.status_success {
         let clear = runner.run(&clear_pgdata_argv(container_ref))?;
         if !clear.status_success {
             return Ok((false, "pg_standby_follow failed", clear));
         }
-        let backup = runner.run(&pg_basebackup_argv(container_ref, params))?;
+        let backup = runner.run(&pg_basebackup_argv(container_ref, params, env_file))?;
         if !backup.status_success {
             return Ok((false, "pg_standby_follow failed", backup));
         }

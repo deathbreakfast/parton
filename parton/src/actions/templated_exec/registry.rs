@@ -1,6 +1,7 @@
 //! Fixed argv builders and outcome classifiers for [`super::TemplatedExecId`].
 
 use super::super::types::{TemplatedExecId, ValidatedTemplatedExecParams};
+use std::path::Path;
 
 /// Testing Postgres image used for one-shot `pg_basebackup` / `pg_rewind` helpers.
 pub(crate) const PG_HELPER_IMAGE: &str = "docker.io/library/postgres:16";
@@ -359,6 +360,29 @@ pub(crate) fn clear_pgdata_argv(container_ref: &str) -> Vec<String> {
     ]
 }
 
+/// `docker run` prefix for the one-shot helpers; `--env-file` carries `PGPASSWORD` when set.
+fn helper_run_argv(container_ref: &str, env_file: Option<&Path>) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["run".into(), "--rm".into()];
+    if let Some(path) = env_file {
+        argv.push("--env-file".into());
+        argv.push(path.display().to_string());
+    }
+    argv.extend([
+        "--volumes-from".into(),
+        container_ref.to_string(),
+        "--add-host".into(),
+        "host.docker.internal:host-gateway".into(),
+    ]);
+    argv
+}
+
+/// Without a sealed password the helper must never prompt; with one, `PGPASSWORD` supplies it.
+fn push_password_mode(argv: &mut Vec<String>, env_file: Option<&Path>) {
+    if env_file.is_none() {
+        argv.push("--no-password".into());
+    }
+}
+
 /// `pg_basebackup -R -X stream` into PGDATA using `--volumes-from`.
 ///
 /// Uses the helper's own bridge network (plus `host.docker.internal`) rather than
@@ -368,14 +392,10 @@ pub(crate) fn clear_pgdata_argv(container_ref: &str) -> Vec<String> {
 pub(crate) fn pg_basebackup_argv(
     container_ref: &str,
     params: &ValidatedTemplatedExecParams,
+    env_file: Option<&Path>,
 ) -> Vec<String> {
-    vec![
-        "run".into(),
-        "--rm".into(),
-        "--volumes-from".into(),
-        container_ref.to_string(),
-        "--add-host".into(),
-        "host.docker.internal:host-gateway".into(),
+    let mut argv = helper_run_argv(container_ref, env_file);
+    argv.extend([
         PG_HELPER_IMAGE.into(),
         "pg_basebackup".into(),
         "-h".into(),
@@ -389,8 +409,9 @@ pub(crate) fn pg_basebackup_argv(
         "-R".into(),
         "-X".into(),
         "stream".into(),
-        "--no-password".into(),
-    ]
+    ]);
+    push_password_mode(&mut argv, env_file);
+    argv
 }
 
 /// `pg_rewind` against the new primary (may fail; caller falls back to wipe+basebackup).
@@ -400,24 +421,21 @@ pub(crate) fn pg_basebackup_argv(
 pub(crate) fn pg_rewind_argv(
     container_ref: &str,
     params: &ValidatedTemplatedExecParams,
+    env_file: Option<&Path>,
 ) -> Vec<String> {
     let source = format!(
         "host={} port={} user={}",
         params.primary_host, params.primary_port, params.user
     );
-    vec![
-        "run".into(),
-        "--rm".into(),
-        "--volumes-from".into(),
-        container_ref.to_string(),
-        "--add-host".into(),
-        "host.docker.internal:host-gateway".into(),
+    let mut argv = helper_run_argv(container_ref, env_file);
+    argv.extend([
         PG_HELPER_IMAGE.into(),
         "pg_rewind".into(),
         format!("--target-pgdata={PGDATA}"),
         format!("--source-server={source}"),
-        "--no-password".into(),
-    ]
+    ]);
+    push_password_mode(&mut argv, env_file);
+    argv
 }
 
 #[cfg(test)]
@@ -582,7 +600,7 @@ mod tests {
             slot_end: 0,
             topology_peers: String::new(),
         };
-        let args = pg_basebackup_argv("pg-1", &p);
+        let args = pg_basebackup_argv("pg-1", &p, None);
         assert!(args.iter().any(|a| a == "pg_basebackup"));
         assert!(args.windows(2).any(|w| w == ["-h", "10.0.0.5"]));
         assert!(args
@@ -590,5 +608,40 @@ mod tests {
             .any(|w| w == ["--add-host", "host.docker.internal:host-gateway"]));
         assert!(!args.iter().any(|a| a.starts_with("--network=container:")));
         assert!(!args.iter().any(|a| a.contains(';')));
+        assert!(args.iter().any(|a| a == "--no-password"));
+        assert!(!args.iter().any(|a| a == "--env-file"));
+    }
+
+    #[test]
+    fn helper_argv_with_env_file_drops_no_password() {
+        let p = ValidatedTemplatedExecParams {
+            primary_host: "10.0.0.5".into(),
+            primary_port: 5432,
+            user: "nucleus_repl".into(),
+            cluster_node_id: String::new(),
+            slot_start: 0,
+            slot_end: 0,
+            topology_peers: String::new(),
+        };
+        let file = Path::new("/tmp/x.env");
+        for args in [
+            pg_basebackup_argv("pg-1", &p, Some(file)),
+            pg_rewind_argv("pg-1", &p, Some(file)),
+        ] {
+            let env = args
+                .iter()
+                .position(|a| a == "--env-file")
+                .expect("env-file");
+            assert_eq!(args[env + 1], "/tmp/x.env");
+            let image = args
+                .iter()
+                .position(|a| a == PG_HELPER_IMAGE)
+                .expect("image");
+            assert!(env < image);
+            assert!(!args.iter().any(|a| a == "--no-password"));
+        }
+        assert!(pg_rewind_argv("pg-1", &p, None)
+            .iter()
+            .any(|a| a == "--no-password"));
     }
 }

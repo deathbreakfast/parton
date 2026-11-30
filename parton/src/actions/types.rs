@@ -202,6 +202,11 @@ pub enum TemplatedExecId {
 /// Secret env var carrying the password an engine should accept after a rotation template.
 pub const ROTATE_NEW_PASSWORD_ENV: &str = "PARTON_ROTATE_NEW_PASSWORD";
 
+/// Optional secret env var on the Postgres standby templates: the replication role's password.
+///
+/// `pg_basebackup` and `pg_rewind` read it from the helper container's environment.
+pub const STANDBY_REPL_PASSWORD_ENV: &str = "PGPASSWORD";
+
 /// Secret env var carrying the password the engine accepts now (used to authenticate).
 pub const ROTATE_OLD_PASSWORD_ENV: &str = "PARTON_ROTATE_OLD_PASSWORD";
 
@@ -247,15 +252,19 @@ impl TemplatedExecId {
         }
     }
 
-    /// Secret env allowlist for credential-rotation templates: `(required, optional)` names.
+    /// Secret env allowlist for templates that take secret env: `(required, optional)` names.
     ///
-    /// Returns `None` for every other template, which must not carry secret env.
+    /// Credential-rotation templates and the Postgres standby templates (optional
+    /// `STANDBY_REPL_PASSWORD_ENV`). Returns `None` for every other template, which must not
+    /// carry secret env.
     #[must_use]
     pub fn rotation_secret_env(self) -> Option<(&'static [&'static str], &'static [&'static str])> {
         const NEW: &[&str] = &[ROTATE_NEW_PASSWORD_ENV];
         const OLD: &[&str] = &[ROTATE_OLD_PASSWORD_ENV];
         const BOTH: &[&str] = &[ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV];
+        const REPL: &[&str] = &[STANDBY_REPL_PASSWORD_ENV];
         match self {
+            Self::PgStandbyBootstrap | Self::PgStandbyFollow => Some((&[], REPL)),
             Self::PgRotatePassword | Self::ChRotatePassword => Some((NEW, OLD)),
             Self::RedisRotatePassword | Self::MongoChangeUserPassword => Some((BOTH, &[])),
             Self::NatsAuthReload => Some((&[], &[])),
