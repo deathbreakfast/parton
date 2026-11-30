@@ -1,0 +1,4 @@
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.x AVX-512 backend only (nightly); no 4.x fix, needs 5.1 via dependents (security:RUSTSEC-2026-0620)
+]
