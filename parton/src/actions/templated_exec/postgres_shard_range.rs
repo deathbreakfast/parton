@@ -22,6 +22,8 @@ const DB: &str = "nucleus";
 ///
 /// Trigger arguments: key column, `hash` or `bounds`, then modulus and remainder or lo and hi.
 /// It rejects a row when its new key (insert, update) or old key (update, delete) is in range.
+/// The `CASE` sits in parentheses: plpgsql ends an `IF` condition at the first `THEN` outside
+/// them, which would otherwise be the `WHEN … THEN` inside the `CASE`.
 fn fence_function_sql(schema: &str) -> String {
     let schema = quote_ident(schema);
     format!(
@@ -35,10 +37,10 @@ BEGIN
   IF TG_OP <> 'DELETE' THEN keys := keys || (to_jsonb(NEW) ->> TG_ARGV[0])::bigint; END IF;
   IF TG_OP <> 'INSERT' THEN keys := keys || (to_jsonb(OLD) ->> TG_ARGV[0])::bigint; END IF;
   FOREACH k IN ARRAY keys LOOP
-    IF k IS NOT NULL AND CASE TG_ARGV[1]
+    IF k IS NOT NULL AND (CASE TG_ARGV[1]
          WHEN 'hash' THEN ((k % a) + a) % a = b
          ELSE k BETWEEN a AND b
-       END THEN
+       END) THEN
       RAISE EXCEPTION 'nucleus shard fence: key % of %.% is in a moving or moved range', k, TG_TABLE_SCHEMA, TG_TABLE_NAME
         USING ERRCODE = 'check_violation';
     END IF;
@@ -422,6 +424,7 @@ mod tests {
         let f = fence_function_sql("billing");
         assert!(f.contains("WHEN 'hash' THEN ((k % a) + a) % a = b"));
         assert!(f.contains("ELSE k BETWEEN a AND b"));
+        assert!(f.contains("AND (CASE TG_ARGV[1]") && f.contains("END) THEN"));
         assert!(f.contains("TG_OP <> 'DELETE'") && f.contains("TG_OP <> 'INSERT'"));
     }
 
