@@ -65,15 +65,10 @@ pub fn validate_deploy_secret_env_vars(vars: &[SecretEnvVar]) -> anyhow::Result<
     Ok(())
 }
 
+/// Docker's `--env-file` parser takes everything after the first `=` literally, so the value is
+/// written verbatim: quoting or escaping would reach the container as part of the value.
 fn env_file_line(key: &str, val: &str) -> String {
-    let needs_quote = val
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '#' | '$' | '"' | '\\' | '\''));
-    if !needs_quote {
-        return format!("{key}={val}\n");
-    }
-    let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("{key}=\"{escaped}\"\n")
+    format!("{key}={val}\n")
 }
 
 /// Writes [`ContainerActionRequest::secret_env_vars`] to a new temp file (Unix mode `0o600`).
@@ -110,4 +105,59 @@ pub fn write_deploy_secret_env_file(request: &ContainerActionRequest) -> anyhow:
             .with_context(|| format!("chmod 0600 {}", path.display()))?;
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(vars: &[(&str, &str)]) -> ContainerActionRequest {
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "node_id": "n1",
+            "container_ref": "c1",
+            "action": "deploy",
+            "tail_lines": null,
+            "secret_env_vars": vars,
+        }))
+        .expect("request json")
+    }
+
+    #[test]
+    fn env_file_writes_values_verbatim() {
+        let pairs = [
+            ("PLAIN", "abc123"),
+            ("SPACED", "pass word"),
+            ("SPECIAL", r#"a$b#c"d'e"#),
+            ("QUOTED", r#""already quoted""#),
+            ("EMPTY", ""),
+        ];
+        let path = write_deploy_secret_env_file(&request(&pairs)).expect("write");
+        let got = std::fs::read_to_string(&path).expect("read");
+        let _ = std::fs::remove_file(&path);
+        let want = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(got, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = write_deploy_secret_env_file(&request(&[("K", "v")])).expect("write");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn env_file_rejects_newline_values() {
+        assert!(write_deploy_secret_env_file(&request(&[("K", "a\nb")])).is_err());
+    }
 }
