@@ -328,9 +328,9 @@ pub use actions::{
     execute_container_action, validate_deploy_secret_env_entry, validate_deploy_secret_env_name,
     validate_deploy_secret_env_vars, write_deploy_secret_env_file, ContainerActionExecutor,
     ContainerActionKind, ContainerActionRequest, ContainerActionResponse, ContainerHealthCheck,
-    DiagnosticMode, DiagnosticSpec, DockerCliActionExecutor, GrowFsSpec, ResourceLimits,
-    SecretEnvVar, TemplatedExecId, TemplatedExecParams, TemplatedExecSpec, VolumeMount,
-    WireguardPeerSpec, ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV,
+    DiagnosticMode, DiagnosticSpec, DockerCliActionExecutor, GrowFsSpec, PresignedObjectUrl,
+    ResourceLimits, SecretEnvVar, TemplatedExecId, TemplatedExecParams, TemplatedExecSpec,
+    VolumeMount, WireguardPeerSpec, ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV,
 };
 pub use agent_runtime::{
     run_heartbeat_step, AgentRuntimeConfig, HeartbeatStepOutcome, PendingReenrollGrace,
