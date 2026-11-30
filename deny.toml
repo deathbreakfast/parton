@@ -6,6 +6,7 @@ version = 2
 yanked = "warn"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fixed release; temporary until the stack moves off chrono (security:RUSTSEC-2026-0543)" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend only; fix is 5.1.0 but crypto_box and ed25519-dalek pin 4.x; temporary until they move to dalek 5 (security:RUSTSEC-2026-0620)" },
 ]
 
 [licenses]
