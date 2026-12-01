@@ -54,6 +54,7 @@ mod grow_fs;
 mod policy;
 mod probe_host;
 mod secret_env;
+mod shard_params;
 mod templated_exec;
 #[cfg(test)]
 mod tests;
@@ -68,6 +69,7 @@ pub use secret_env::{
     validate_deploy_secret_env_entry, validate_deploy_secret_env_name,
     validate_deploy_secret_env_vars, write_deploy_secret_env_file,
 };
+pub use types::{shard_hash_bucket, ShardKeyRangeParam, ShardTableRef};
 pub use types::{
     ContainerActionKind, ContainerActionRequest, ContainerActionResponse, ContainerHealthCheck,
     DiagnosticMode, DiagnosticSpec, GrowFsSpec, PresignedObjectUrl, ResourceLimits, SecretEnvVar,

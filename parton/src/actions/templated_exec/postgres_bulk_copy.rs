@@ -150,6 +150,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = psql_peer_argv("pg-src", &p, CREATE_TABLE_SQL);
         assert_eq!(args[0], "exec");
@@ -172,6 +173,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let args = psql_local_argv("pg-src", &p, CREATE_TABLE_SQL);
         assert!(!args.iter().any(|a| a == "-h"));

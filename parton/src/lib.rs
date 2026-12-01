@@ -332,6 +332,7 @@ pub use actions::{
     ResourceLimits, SecretEnvVar, TemplatedExecId, TemplatedExecParams, TemplatedExecSpec,
     VolumeMount, WireguardPeerSpec, ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV,
 };
+pub use actions::{shard_hash_bucket, ShardKeyRangeParam, ShardTableRef};
 pub use agent_runtime::{
     run_heartbeat_step, AgentRuntimeConfig, HeartbeatStepOutcome, PendingReenrollGrace,
 };

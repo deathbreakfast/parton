@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub use super::shard_params::{shard_hash_bucket, ShardKeyRangeParam, ShardTableRef};
+pub(crate) use super::shard_params::{ShardEngine, ShardOp, ValidatedShardTarget};
+
 /// The supported container lifecycle and inspection operations.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -211,6 +214,57 @@ pub enum TemplatedExecId {
     /// A checksum mismatch fails without touching the database. The response payload reports the
     /// `sha256` it read either way. `user` defaults to `nucleus`.
     PgLogicalRestore,
+    /// Check a manifest table on this member: the table and key column exist, and the key is a
+    /// `NOT NULL` `smallint` / `integer` / `bigint` (`information_schema`).
+    ///
+    /// Requires `shard_table`. Fails with `catalog_mismatch: …` naming the first difference.
+    PgShardCatalogCheck,
+    /// Make the destination peer's rows in `key_range` equal this member's, replacing what is
+    /// there. Creates the destination table from `pg_dump --schema-only` when it is missing, then
+    /// deletes the range and loads `COPY (SELECT … WHERE <range>)` in one transaction.
+    ///
+    /// Requires `shard_table`, `key_range` and the destination `primary_host` / `primary_port`.
+    PgShardRangeCopy,
+    /// Row count and key checksum of `key_range` on this member and on the destination peer.
+    ///
+    /// The checksum is the sum of `hashint8extended(key, 0)` over the range, mod 2^64, so it does
+    /// not depend on row order. Requires `shard_table`, `key_range` and the destination peer.
+    PgShardRangeDigest,
+    /// `count(*)` of a whole table on this member (rebalance load probe). Requires `shard_table`.
+    PgShardTableRows,
+    /// Reject inserts, updates and deletes of rows in `key_range` with a trigger. Setting a fence
+    /// that is already set succeeds. Requires `shard_table` and `key_range`.
+    PgShardFenceSet,
+    /// Drop the fence trigger [`Self::PgShardFenceSet`] made. Succeeds when none is set.
+    PgShardFenceLift,
+    /// Drop the range's fence and delete its rows in one transaction, after routing has moved
+    /// the range away. Safe to repeat. Requires `shard_table` and `key_range`.
+    PgShardSourceRangeDelete,
+    /// Check a manifest table on this member: the table and key column exist, and the key is a
+    /// non-`Nullable` `Int8`–`Int64` / `UInt8`–`UInt32` (`system.columns`).
+    ///
+    /// `shard_table.schema` is the database. Fails with `catalog_mismatch: …`.
+    ChShardCatalogCheck,
+    /// Make the destination peer's rows in `key_range` equal this member's: create the
+    /// destination table from `SHOW CREATE TABLE` when it is missing, clear the range with a
+    /// synchronous `ALTER TABLE … DELETE`, then `INSERT INTO FUNCTION remote(…) SELECT … WHERE
+    /// <range>` from this member.
+    ///
+    /// Requires `shard_table`, `key_range` and the destination peer (native port, default `9000`).
+    ChShardRangeCopy,
+    /// Row count and key checksum (`sum(intHash64(key))`, wrapping at 2^64) of `key_range` on
+    /// this member and on the destination peer.
+    ChShardRangeDigest,
+    /// `count()` of a whole table on this member (rebalance load probe). Requires `shard_table`.
+    ChShardTableRows,
+    /// Reject inserts into `key_range` with a `CHECK NOT (<range>)` constraint. Setting a fence
+    /// that is already set succeeds. Requires `shard_table` and `key_range`.
+    ChShardFenceSet,
+    /// Drop the constraint [`Self::ChShardFenceSet`] added. Succeeds when none is set.
+    ChShardFenceLift,
+    /// Delete the range's rows (synchronous `ALTER TABLE … DELETE`), then drop its fence. Safe
+    /// to repeat. Requires `shard_table` and `key_range`.
+    ChShardSourceRangeDelete,
 }
 
 /// Secret env var carrying the password an engine should accept after a rotation template.
@@ -265,7 +319,44 @@ impl TemplatedExecId {
             Self::NatsAuthReload => "nats_auth_reload",
             Self::PgLogicalDump => "pg_logical_dump",
             Self::PgLogicalRestore => "pg_logical_restore",
+            Self::PgShardCatalogCheck => "pg_shard_catalog_check",
+            Self::PgShardRangeCopy => "pg_shard_range_copy",
+            Self::PgShardRangeDigest => "pg_shard_range_digest",
+            Self::PgShardTableRows => "pg_shard_table_rows",
+            Self::PgShardFenceSet => "pg_shard_fence_set",
+            Self::PgShardFenceLift => "pg_shard_fence_lift",
+            Self::PgShardSourceRangeDelete => "pg_shard_source_range_delete",
+            Self::ChShardCatalogCheck => "ch_shard_catalog_check",
+            Self::ChShardRangeCopy => "ch_shard_range_copy",
+            Self::ChShardRangeDigest => "ch_shard_range_digest",
+            Self::ChShardTableRows => "ch_shard_table_rows",
+            Self::ChShardFenceSet => "ch_shard_fence_set",
+            Self::ChShardFenceLift => "ch_shard_fence_lift",
+            Self::ChShardSourceRangeDelete => "ch_shard_source_range_delete",
         }
+    }
+
+    /// Engine and operation for the manifest-driven shard templates; `None` for every other one.
+    #[must_use]
+    pub(crate) fn shard_exec(self) -> Option<(ShardEngine, ShardOp)> {
+        use ShardEngine::{ClickHouse, Postgres};
+        Some(match self {
+            Self::PgShardCatalogCheck => (Postgres, ShardOp::CatalogCheck),
+            Self::PgShardRangeCopy => (Postgres, ShardOp::RangeCopy),
+            Self::PgShardRangeDigest => (Postgres, ShardOp::RangeDigest),
+            Self::PgShardTableRows => (Postgres, ShardOp::TableRows),
+            Self::PgShardFenceSet => (Postgres, ShardOp::FenceSet),
+            Self::PgShardFenceLift => (Postgres, ShardOp::FenceLift),
+            Self::PgShardSourceRangeDelete => (Postgres, ShardOp::SourceRangeDelete),
+            Self::ChShardCatalogCheck => (ClickHouse, ShardOp::CatalogCheck),
+            Self::ChShardRangeCopy => (ClickHouse, ShardOp::RangeCopy),
+            Self::ChShardRangeDigest => (ClickHouse, ShardOp::RangeDigest),
+            Self::ChShardTableRows => (ClickHouse, ShardOp::TableRows),
+            Self::ChShardFenceSet => (ClickHouse, ShardOp::FenceSet),
+            Self::ChShardFenceLift => (ClickHouse, ShardOp::FenceLift),
+            Self::ChShardSourceRangeDelete => (ClickHouse, ShardOp::SourceRangeDelete),
+            _ => return None,
+        })
     }
 
     /// Secret env allowlist for templates that take secret env: `(required, optional)` names.
@@ -307,6 +398,10 @@ impl TemplatedExecId {
                 | Self::MongoConfigRsInitiate
                 | Self::MongoConfigRsAdd
                 | Self::MongoAddShard
+                | Self::PgShardRangeCopy
+                | Self::PgShardRangeDigest
+                | Self::ChShardRangeCopy
+                | Self::ChShardRangeDigest
         )
     }
 
@@ -374,7 +469,10 @@ impl TemplatedExecId {
             }
             Self::ChRmtBootstrap | Self::ChKeeperQuorumApply => 9181,
             Self::ChRmtFollow => 8123,
-            Self::ChRemoteServersApply | Self::ChShardBulkCopy => 9000,
+            Self::ChRemoteServersApply
+            | Self::ChShardBulkCopy
+            | Self::ChShardRangeCopy
+            | Self::ChShardRangeDigest => 9000,
             Self::MongoRsInitiate
             | Self::MongoRsAdd
             | Self::MongoConfigRsInitiate
@@ -467,6 +565,12 @@ pub struct TemplatedExecParams {
     /// Lowercase hex SHA-256 the restore template expects the downloaded object to have.
     #[serde(default)]
     pub expected_sha256: String,
+    /// Table a `Pg*Shard*` / `Ch*Shard*` template works on (identifiers only, quoted by Parton).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_table: Option<ShardTableRef>,
+    /// Key range for the shard range templates (copy, digest, fence, source delete).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<ShardKeyRangeParam>,
 }
 
 impl TemplatedExecParams {
@@ -510,15 +614,17 @@ impl TemplatedExecParams {
 
         let object_url = self.validate_object_url(template)?;
         let expected_sha256 = self.validate_expected_sha256(template)?;
+        let shard = self.validate_shard_target(template)?;
 
-        // Testing Postgres promote and logical dump / restore: same default user as standby
-        // (`nucleus`); allow override.
+        // Testing Postgres promote, logical dump / restore and the Postgres shard templates:
+        // same default user as standby (`nucleus`); allow override.
         if matches!(
             template,
             TemplatedExecId::PgPromote
                 | TemplatedExecId::PgLogicalDump
                 | TemplatedExecId::PgLogicalRestore
-        ) {
+        ) || matches!(template.shard_exec(), Some((ShardEngine::Postgres, _)))
+        {
             let u = self.user.trim();
             if u.is_empty() {
                 user = "nucleus".to_string();
@@ -539,6 +645,7 @@ impl TemplatedExecParams {
             topology_peers,
             object_url,
             expected_sha256,
+            shard,
         })
     }
 
@@ -577,6 +684,29 @@ impl TemplatedExecParams {
             anyhow::bail!("expected_sha256_invalid");
         }
         Ok(hex.to_ascii_lowercase())
+    }
+
+    fn validate_shard_target(
+        &self,
+        template: TemplatedExecId,
+    ) -> anyhow::Result<Option<ValidatedShardTarget>> {
+        let Some((_, op)) = template.shard_exec() else {
+            return Ok(None);
+        };
+        let table = self
+            .shard_table
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("shard_table_missing"))?;
+        let range = if op.needs_key_range() {
+            let range = self
+                .key_range
+                .ok_or_else(|| anyhow::anyhow!("key_range_missing"))?;
+            range.validate()?;
+            Some(range)
+        } else {
+            None
+        };
+        Ok(Some(ValidatedShardTarget::new(table, range)?))
     }
 
     fn validate_primary_conn(
@@ -752,6 +882,8 @@ pub struct ValidatedTemplatedExecParams {
     pub object_url: PresignedObjectUrl,
     /// Validated lowercase hex SHA-256 the restore expects (empty when unused).
     pub expected_sha256: String,
+    /// Validated shard table and key range (shard templates only).
+    pub shard: Option<ValidatedShardTarget>,
 }
 
 fn templated_host_allowed(host: &str) -> bool {
