@@ -197,6 +197,20 @@ pub enum TemplatedExecId {
     ///
     /// Takes no secret env; the config the server reloads is written outside the container.
     NatsAuthReload,
+    /// Whole-database `pg_dump -Fc` of `nucleus`, uploaded with a plain `PUT` to `object_url`.
+    ///
+    /// `object_url` is a presigned URL (query-signed, `UNSIGNED-PAYLOAD`), so no storage key
+    /// goes into the payload. The response payload reports `size_bytes`, the lowercase hex
+    /// `sha256` of the uploaded bytes and the server's `server_version`. `user` defaults to
+    /// `nucleus`.
+    PgLogicalDump,
+    /// Download a [`PgLogicalDump`](Self::PgLogicalDump) object with a plain `GET` from
+    /// `object_url`, check it against `expected_sha256`, then `pg_restore --clean` it into
+    /// `nucleus`.
+    ///
+    /// A checksum mismatch fails without touching the database. The response payload reports the
+    /// `sha256` it read either way. `user` defaults to `nucleus`.
+    PgLogicalRestore,
 }
 
 /// Secret env var carrying the password an engine should accept after a rotation template.
@@ -249,6 +263,8 @@ impl TemplatedExecId {
             Self::MongoChangeUserPassword => "mongo_change_user_password",
             Self::ChRotatePassword => "ch_rotate_password",
             Self::NatsAuthReload => "nats_auth_reload",
+            Self::PgLogicalDump => "pg_logical_dump",
+            Self::PgLogicalRestore => "pg_logical_restore",
         }
     }
 
@@ -292,6 +308,12 @@ impl TemplatedExecId {
                 | Self::MongoConfigRsAdd
                 | Self::MongoAddShard
         )
+    }
+
+    /// Whether [`TemplatedExecParams`] must include a presigned `object_url`.
+    #[must_use]
+    pub fn requires_object_url(self) -> bool {
+        matches!(self, Self::PgLogicalDump | Self::PgLogicalRestore)
     }
 
     /// Whether `user` carries a Mongo replica-set / shard name (restricted charset).
@@ -366,6 +388,53 @@ impl TemplatedExecId {
 /// Max slots included in one `CLUSTER ADDSLOTS` / SETSLOT batch argv.
 pub const TEMPLATED_EXEC_MAX_SLOT_BATCH: u16 = 64;
 
+/// Max length of a presigned [`TemplatedExecParams::object_url`].
+const OBJECT_URL_MAX_LEN: usize = 8192;
+
+/// Presigned object URL for the logical dump / restore templates.
+///
+/// The query string is a bearer credential until it expires, so `Debug` prints `<redacted>`
+/// and Parton keeps the value out of logs, errors and responses.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct PresignedObjectUrl(pub String);
+
+impl PresignedObjectUrl {
+    /// The URL as sent on the wire.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether no URL was given.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+}
+
+impl std::fmt::Debug for PresignedObjectUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            f.write_str("PresignedObjectUrl(\"\")")
+        } else {
+            f.write_str("PresignedObjectUrl(<redacted>)")
+        }
+    }
+}
+
+impl From<String> for PresignedObjectUrl {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for PresignedObjectUrl {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
 /// Typed parameters for standby / Redis / CLUSTER templates.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TemplatedExecParams {
@@ -392,6 +461,12 @@ pub struct TemplatedExecParams {
     /// Keeper: `host:port,host:port`. Remote servers: `shard@host:port,shard@host:port`.
     #[serde(default)]
     pub topology_peers: String,
+    /// Presigned `PUT` (dump) or `GET` (restore) URL for the logical dump / restore templates.
+    #[serde(default)]
+    pub object_url: PresignedObjectUrl,
+    /// Lowercase hex SHA-256 the restore template expects the downloaded object to have.
+    #[serde(default)]
+    pub expected_sha256: String,
 }
 
 impl TemplatedExecParams {
@@ -400,7 +475,8 @@ impl TemplatedExecParams {
     /// # Errors
     ///
     /// `primary_host_empty` / `primary_host_invalid` / `user_invalid` /
-    /// `cluster_node_id_empty` / `cluster_node_id_invalid` / `slot_range_invalid`.
+    /// `cluster_node_id_empty` / `cluster_node_id_invalid` / `slot_range_invalid` /
+    /// `object_url_empty` / `object_url_invalid` / `expected_sha256_invalid`.
     pub fn validate_for(
         &self,
         template: TemplatedExecId,
@@ -432,8 +508,17 @@ impl TemplatedExecParams {
             user = u.to_string();
         }
 
-        // Testing Postgres promote: same default user as standby (`nucleus`); allow override.
-        if matches!(template, TemplatedExecId::PgPromote) {
+        let object_url = self.validate_object_url(template)?;
+        let expected_sha256 = self.validate_expected_sha256(template)?;
+
+        // Testing Postgres promote and logical dump / restore: same default user as standby
+        // (`nucleus`); allow override.
+        if matches!(
+            template,
+            TemplatedExecId::PgPromote
+                | TemplatedExecId::PgLogicalDump
+                | TemplatedExecId::PgLogicalRestore
+        ) {
             let u = self.user.trim();
             if u.is_empty() {
                 user = "nucleus".to_string();
@@ -452,7 +537,46 @@ impl TemplatedExecParams {
             slot_start,
             slot_end,
             topology_peers,
+            object_url,
+            expected_sha256,
         })
+    }
+
+    /// Syntax checks only; the SSRF host check runs when the transfer starts.
+    fn validate_object_url(&self, template: TemplatedExecId) -> anyhow::Result<PresignedObjectUrl> {
+        if !template.requires_object_url() {
+            return Ok(PresignedObjectUrl::default());
+        }
+        let raw = self.object_url.as_str().trim();
+        if raw.is_empty() {
+            anyhow::bail!("object_url_empty");
+        }
+        if raw.len() > OBJECT_URL_MAX_LEN {
+            anyhow::bail!("object_url_invalid");
+        }
+        // Parse errors echo the input, so they are dropped rather than wrapped.
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            anyhow::bail!("object_url_invalid");
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none_or(str::is_empty)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            anyhow::bail!("object_url_invalid");
+        }
+        Ok(PresignedObjectUrl(raw.to_string()))
+    }
+
+    fn validate_expected_sha256(&self, template: TemplatedExecId) -> anyhow::Result<String> {
+        if !matches!(template, TemplatedExecId::PgLogicalRestore) {
+            return Ok(String::new());
+        }
+        let hex = self.expected_sha256.trim();
+        if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("expected_sha256_invalid");
+        }
+        Ok(hex.to_ascii_lowercase())
     }
 
     fn validate_primary_conn(
@@ -624,6 +748,10 @@ pub struct ValidatedTemplatedExecParams {
     pub slot_end: u16,
     /// Validated topology peer list (empty when unused).
     pub topology_peers: String,
+    /// Validated presigned object URL (empty when unused).
+    pub object_url: PresignedObjectUrl,
+    /// Validated lowercase hex SHA-256 the restore expects (empty when unused).
+    pub expected_sha256: String,
 }
 
 fn templated_host_allowed(host: &str) -> bool {

@@ -22,6 +22,12 @@
 //! `pg_rewind` helper containers through `docker run --env-file` and `--no-password` is dropped,
 //! so a standby can authenticate to a password-only primary.
 //!
+//! Logical backup templates ([`TemplatedExecId::PgLogicalDump`],
+//! [`TemplatedExecId::PgLogicalRestore`]) move a whole-database `pg_dump -Fc` object through a
+//! presigned URL in `object_url`. Parton streams the bytes between `docker exec` and a plain HTTP
+//! `PUT` / `GET` on the host, hashing them on the way, so the payload carries no storage key and
+//! the Postgres image needs no HTTP client. The URL never reaches logs, errors or responses.
+//!
 //! The control plane / orchestrator owns role swap and reconcile orchestration; deploy,
 //! [`GrowFs`](crate::GrowFsSpec), and diagnostic action kinds live in sibling modules.
 //!
@@ -151,13 +157,32 @@
 //! }];
 //! let _ = (rotate, secret_env_vars);
 //! ```
+//!
+//! Dump the `nucleus` database to a URL Nucleus presigned for `PUT`. The response payload
+//! carries `size_bytes`, `sha256` and `server_version`; pass that `sha256` back as
+//! `expected_sha256` on [`TemplatedExecId::PgLogicalRestore`]:
+//!
+//! ```no_run
+//! use parton::{TemplatedExecId, TemplatedExecParams, TemplatedExecSpec};
+//!
+//! let dump = TemplatedExecSpec {
+//!     template: TemplatedExecId::PgLogicalDump,
+//!     params: TemplatedExecParams {
+//!         object_url: "https://backups.example/stack-1/pg.dump?X-Amz-Signature=…".into(),
+//!         ..Default::default()
+//!     },
+//! };
+//! let _ = dump;
+//! ```
 
 mod clickhouse_bulk_copy;
 mod clickhouse_rmt;
 mod credential_rotate;
 mod mongodb_rs;
 mod mongodb_sharded;
+mod object_transfer;
 mod postgres_bulk_copy;
+mod postgres_logical;
 mod postgres_standby;
 mod redis_migrate_keys;
 mod registry;
@@ -172,7 +197,9 @@ use clickhouse_rmt::clickhouse_templated_exec_argv;
 use credential_rotate::{rotation_exec_argv, validate_rotation_secret_env, RotationEnvFile};
 use mongodb_rs::mongodb_templated_exec_argv;
 use mongodb_sharded::mongodb_sharded_templated_exec_argv;
+use object_transfer::{HttpObjectTransfer, ObjectTransfer};
 use postgres_bulk_copy::run_pg_shard_bulk_copy;
+use postgres_logical::{run_pg_logical_dump, run_pg_logical_restore};
 use postgres_standby::{run_standby_bootstrap, run_standby_follow};
 use redis_migrate_keys::run_migrate_slot_keys;
 use registry::{classify_promote_outcome, promote_exec_argv, redis_templated_exec_argv};
@@ -182,6 +209,15 @@ use runner::{DockerCliRunner, ProcessDockerCliRunner};
 pub(crate) fn run_templated_exec_with(
     request: &ContainerActionRequest,
     runner: &dyn DockerCliRunner,
+) -> anyhow::Result<ContainerActionResponse> {
+    run_templated_exec_with_transfer(request, runner, &HttpObjectTransfer)
+}
+
+/// Execute templated exec with an injectable runner and object transfer (unit tests).
+pub(crate) fn run_templated_exec_with_transfer(
+    request: &ContainerActionRequest,
+    runner: &dyn DockerCliRunner,
+    transfer: &dyn ObjectTransfer,
 ) -> anyhow::Result<ContainerActionResponse> {
     let spec = request
         .templated_exec
@@ -211,6 +247,7 @@ pub(crate) fn run_templated_exec_with(
         &params,
         env_file.as_ref().map(RotationEnvFile::path),
         runner,
+        transfer,
     );
     drop(env_file);
     let (success, message, payload_extra) = dispatched?;
@@ -249,8 +286,15 @@ fn dispatch_templated_exec(
     params: &ValidatedTemplatedExecParams,
     env_file: Option<&std::path::Path>,
     runner: &dyn DockerCliRunner,
+    transfer: &dyn ObjectTransfer,
 ) -> anyhow::Result<(bool, &'static str, serde_json::Value)> {
     Ok(match template {
+        TemplatedExecId::PgLogicalDump => {
+            run_pg_logical_dump(container_ref, params, runner, transfer)?
+        }
+        TemplatedExecId::PgLogicalRestore => {
+            run_pg_logical_restore(container_ref, params, runner, transfer)?
+        }
         TemplatedExecId::PgRotatePassword
         | TemplatedExecId::RedisRotatePassword
         | TemplatedExecId::MongoChangeUserPassword

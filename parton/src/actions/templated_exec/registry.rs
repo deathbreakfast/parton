@@ -76,7 +76,9 @@ pub(crate) fn promote_exec_argv(
         | TemplatedExecId::RedisRotatePassword
         | TemplatedExecId::MongoChangeUserPassword
         | TemplatedExecId::ChRotatePassword
-        | TemplatedExecId::NatsAuthReload => Vec::new(),
+        | TemplatedExecId::NatsAuthReload
+        | TemplatedExecId::PgLogicalDump
+        | TemplatedExecId::PgLogicalRestore => Vec::new(),
     }
 }
 
@@ -191,6 +193,8 @@ fn promote_success_message(id: TemplatedExecId) -> &'static str {
         TemplatedExecId::MongoChangeUserPassword => "mongo_change_user_password ok",
         TemplatedExecId::ChRotatePassword => "ch_rotate_password ok",
         TemplatedExecId::NatsAuthReload => "nats_auth_reload ok",
+        TemplatedExecId::PgLogicalDump => "pg_logical_dump ok",
+        TemplatedExecId::PgLogicalRestore => "pg_logical_restore ok",
     }
 }
 
@@ -284,6 +288,8 @@ fn classify_promote_failure(id: TemplatedExecId, lower: &str) -> (bool, &'static
         TemplatedExecId::MongoChangeUserPassword => (false, "mongo_change_user_password failed"),
         TemplatedExecId::ChRotatePassword => (false, "ch_rotate_password failed"),
         TemplatedExecId::NatsAuthReload => (false, "nats_auth_reload failed"),
+        TemplatedExecId::PgLogicalDump => (false, "pg_logical_dump failed"),
+        TemplatedExecId::PgLogicalRestore => (false, "pg_logical_restore failed"),
     }
 }
 
@@ -480,6 +486,8 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisReplicaof, &p);
         assert_eq!(&args[2..], ["redis-cli", "REPLICAOF", "10.0.0.5", "6379"]);
@@ -496,6 +504,8 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMeet, &p);
         assert_eq!(
@@ -514,6 +524,8 @@ mod tests {
             slot_start: 10,
             slot_end: 12,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSlotsAssign, &p);
@@ -533,6 +545,8 @@ mod tests {
             slot_start: 7,
             slot_end: 7,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMigrate, &p);
         assert_eq!(
@@ -558,6 +572,8 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMyId, &p);
         assert_eq!(&args[2..], ["redis-cli", "CLUSTER", "MYID"]);
@@ -573,6 +589,8 @@ mod tests {
             slot_start: 9,
             slot_end: 9,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSetslotImporting, &p);
@@ -599,6 +617,8 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let args = pg_basebackup_argv("pg-1", &p, None);
         assert!(args.iter().any(|a| a == "pg_basebackup"));
@@ -622,6 +642,8 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
         };
         let file = Path::new("/tmp/x.env");
         for args in [

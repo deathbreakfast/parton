@@ -70,8 +70,8 @@ pub use secret_env::{
 };
 pub use types::{
     ContainerActionKind, ContainerActionRequest, ContainerActionResponse, ContainerHealthCheck,
-    DiagnosticMode, DiagnosticSpec, GrowFsSpec, ResourceLimits, SecretEnvVar, TemplatedExecId,
-    TemplatedExecParams, TemplatedExecSpec, VolumeMount, WireguardPeerSpec,
+    DiagnosticMode, DiagnosticSpec, GrowFsSpec, PresignedObjectUrl, ResourceLimits, SecretEnvVar,
+    TemplatedExecId, TemplatedExecParams, TemplatedExecSpec, VolumeMount, WireguardPeerSpec,
     ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV,
 };
 
