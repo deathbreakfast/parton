@@ -693,6 +693,7 @@ mod tests {
             topology_peers: String::new(),
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
+            shard: None,
         };
         let file = Path::new("/tmp/x.env");
         for args in [
