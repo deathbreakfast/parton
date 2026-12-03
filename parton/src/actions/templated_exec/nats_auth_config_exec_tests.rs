@@ -266,6 +266,42 @@ fn symlinked_config_dir_outside_root_is_refused() {
     assert!(!target.join(NATS_AUTH_CONFIG_FILE).exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_ancestor_is_refused_before_anything_is_created() {
+    let (root, dir) = temp_layout();
+    let outside = tempfile::tempdir().expect("outside");
+    // `<root>/stack-1` points elsewhere; nothing may be created under the target.
+    std::os::unix::fs::symlink(outside.path(), root.path().join("stack-1")).expect("symlink");
+
+    for password in [None, Some(NEW_PW)] {
+        let err = write_config_under(root.path(), &dir, password, TEST_COST).expect_err("escape");
+        assert_eq!(err.to_string(), "config_dir_escapes_root");
+    }
+    let created: Vec<_> = std::fs::read_dir(outside.path())
+        .expect("read_dir")
+        .collect();
+    assert!(created.is_empty(), "no dirs created through the symlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_existing_config_dir_is_tightened_to_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, dir) = temp_layout();
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let parent_mode = mode_of(dir.parent().expect("parent"));
+
+    write_config_under(root.path(), &dir, None, TEST_COST).expect("bootstrap");
+    assert_eq!(mode_of(&dir), 0o700);
+    assert_eq!(
+        mode_of(dir.parent().expect("parent")),
+        parent_mode,
+        "parents untouched"
+    );
+}
+
 #[test]
 fn config_write_round_trips_wire_label_and_param() {
     let wire = serde_json::to_value(TemplatedExecId::NatsAuthConfigWrite).expect("ser");

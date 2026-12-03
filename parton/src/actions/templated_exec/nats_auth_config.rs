@@ -13,7 +13,7 @@
 use super::super::policy::validate_volume_mount_policy;
 use super::super::types::{VolumeMount, NATS_AUTH_CONFIG_DIR_NAME, NATS_AUTH_CONFIG_ROOT};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// File name inside the config dir; the NATS preset passes `--config <mount>/nats-auth.conf`.
 pub(crate) const NATS_AUTH_CONFIG_FILE: &str = "nats-auth.conf";
@@ -76,6 +76,9 @@ pub(crate) fn write_nats_auth_config(
 
 /// Create `dir` (0700) and write the config file, refusing if `dir` resolves outside `root`.
 ///
+/// Nothing is created through a symlink: every component below `root` is checked with
+/// `symlink_metadata` before the next one is made.
+///
 /// Without a password the bootstrap file is created only when missing. With one, the bcrypt hash
 /// goes to a `0600` temp file renamed over the config, so the server never reads a partial file.
 /// Errors never carry the password.
@@ -90,7 +93,7 @@ pub(crate) fn write_config_under(
     new_password: Option<&str>,
     cost: u32,
 ) -> anyhow::Result<NatsAuthConfigOutcome> {
-    create_config_dir(dir)?;
+    create_config_dir(root, dir)?;
     let root_real = root
         .canonicalize()
         .map_err(|_| anyhow::anyhow!("config_dir_create_failed"))?;
@@ -149,22 +152,80 @@ authorization {{
     )
 }
 
-/// Parents keep the default mode (other bind mounts share them); only the leaf is `0700`.
-fn create_config_dir(dir: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| anyhow::anyhow!("config_dir_create_failed"))?;
+/// Create each missing component of `dir` below `root`, never following a symlink.
+///
+/// `root` itself may be a symlink (it's a fixed path an operator can relocate); anything below it
+/// that is a symlink is refused before anything is created past it. Parents keep the default
+/// mode (other bind mounts share them); the leaf is `0700`, including when it already existed.
+fn create_config_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(root).map_err(|_| anyhow::anyhow!("config_dir_create_failed"))?;
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| anyhow::anyhow!("config_dir_escapes_root"))?;
+    let mut path = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            anyhow::bail!("config_dir_escapes_root");
+        };
+        path.push(name);
+        let leaf = components.peek().is_none();
+        ensure_real_dir(&path, leaf)?;
+        if leaf {
+            set_owner_only(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// `path` must be a real directory (not a symlink); create it when missing.
+fn ensure_real_dir(path: &Path, leaf: bool) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => return check_real_dir(&meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => anyhow::bail!("config_dir_create_failed"),
     }
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    if leaf {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    match builder.create(dir) {
+    #[cfg(not(unix))]
+    let _ = leaf;
+    match builder.create(path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        // Created by someone else in between: check what it is now.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|_| anyhow::anyhow!("config_dir_create_failed"))?;
+            check_real_dir(&meta)
+        }
         Err(_) => anyhow::bail!("config_dir_create_failed"),
     }
+}
+
+fn check_real_dir(meta: &std::fs::Metadata) -> anyhow::Result<()> {
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("config_dir_escapes_root");
+    }
+    if !meta.is_dir() {
+        anyhow::bail!("config_dir_create_failed");
+    }
+    Ok(())
+}
+
+/// Tighten a pre-existing leaf to `0700` (it was checked not to be a symlink).
+fn set_owner_only(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| anyhow::anyhow!("config_dir_create_failed"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// `create_new` (never follows or reuses an existing path) with mode `0600`.
