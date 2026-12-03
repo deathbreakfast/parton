@@ -198,8 +198,19 @@ pub enum TemplatedExecId {
     ChRotatePassword,
     /// `nats-server --signal reload=1`: re-read the server config (auth block included).
     ///
-    /// Takes no secret env; the config the server reloads is written outside the container.
+    /// Takes no secret env; the config the server reloads is written outside the container by
+    /// [`NatsAuthConfigWrite`](Self::NatsAuthConfigWrite).
     NatsAuthReload,
+    /// Write the NATS auth config into a host dir the NATS container bind-mounts.
+    ///
+    /// Runs on the host, not in the container (the NATS image is scratch). `config_dir` must be
+    /// `/var/lib/nucleus/<stack>/<member>/nats-auth`, and absolute host writes need
+    /// `PARTON_ALLOW_HOST_MOUNTS=1`, the same opt-in the bind mount itself needs. Without secret
+    /// env it creates `nats-auth.conf` when missing, with the password read from the container's
+    /// `$NATS_PASSWORD`. With [`ROTATE_NEW_PASSWORD_ENV`] it replaces the file with a bcrypt hash
+    /// of the new password, so the file never holds plaintext. Follow it with
+    /// [`NatsAuthReload`](Self::NatsAuthReload).
+    NatsAuthConfigWrite,
     /// Whole-database `pg_dump -Fc` of `nucleus`, uploaded with a plain `PUT` to `object_url`.
     ///
     /// `object_url` is a presigned URL (query-signed, `UNSIGNED-PAYLOAD`), so no storage key
@@ -317,6 +328,7 @@ impl TemplatedExecId {
             Self::MongoChangeUserPassword => "mongo_change_user_password",
             Self::ChRotatePassword => "ch_rotate_password",
             Self::NatsAuthReload => "nats_auth_reload",
+            Self::NatsAuthConfigWrite => "nats_auth_config_write",
             Self::PgLogicalDump => "pg_logical_dump",
             Self::PgLogicalRestore => "pg_logical_restore",
             Self::PgShardCatalogCheck => "pg_shard_catalog_check",
@@ -375,6 +387,7 @@ impl TemplatedExecId {
             Self::PgRotatePassword | Self::ChRotatePassword => Some((NEW, OLD)),
             Self::RedisRotatePassword | Self::MongoChangeUserPassword => Some((BOTH, &[])),
             Self::NatsAuthReload => Some((&[], &[])),
+            Self::NatsAuthConfigWrite => Some((&[], NEW)),
             _ => None,
         }
     }
@@ -571,6 +584,9 @@ pub struct TemplatedExecParams {
     /// Key range for the shard range templates (copy, digest, fence, source delete).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_range: Option<ShardKeyRangeParam>,
+    /// Host dir [`TemplatedExecId::NatsAuthConfigWrite`] writes `nats-auth.conf` into.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_dir: String,
 }
 
 impl TemplatedExecParams {
@@ -615,6 +631,7 @@ impl TemplatedExecParams {
         let object_url = self.validate_object_url(template)?;
         let expected_sha256 = self.validate_expected_sha256(template)?;
         let shard = self.validate_shard_target(template)?;
+        let config_dir = self.validate_config_dir(template)?;
 
         // Testing Postgres promote, logical dump / restore and the Postgres shard templates: same
         // default user as standby (`nucleus`); allow override.
@@ -646,7 +663,22 @@ impl TemplatedExecParams {
             object_url,
             expected_sha256,
             shard,
+            config_dir,
         })
+    }
+
+    fn validate_config_dir(&self, template: TemplatedExecId) -> anyhow::Result<String> {
+        if !matches!(template, TemplatedExecId::NatsAuthConfigWrite) {
+            return Ok(String::new());
+        }
+        let dir = self.config_dir.trim();
+        if dir.is_empty() {
+            anyhow::bail!("config_dir_empty");
+        }
+        if !nats_auth_config_dir_allowed(dir) {
+            anyhow::bail!("config_dir_invalid");
+        }
+        Ok(dir.to_string())
     }
 
     /// Syntax checks only; the SSRF host check runs when the transfer starts.
@@ -884,6 +916,38 @@ pub struct ValidatedTemplatedExecParams {
     pub expected_sha256: String,
     /// Validated shard table and key range (shard templates only).
     pub shard: Option<ValidatedShardTarget>,
+    /// Validated NATS auth config dir (empty when unused).
+    pub config_dir: String,
+}
+
+/// Host root every [`TemplatedExecId::NatsAuthConfigWrite`] `config_dir` sits under.
+pub(crate) const NATS_AUTH_CONFIG_ROOT: &str = "/var/lib/nucleus";
+
+/// Last path segment of a NATS auth config dir.
+pub(crate) const NATS_AUTH_CONFIG_DIR_NAME: &str = "nats-auth";
+
+/// `true` only for `/var/lib/nucleus/<seg>/<seg>/nats-auth` with `[A-Za-z0-9_-]` segments.
+///
+/// That shape is the whole carve-out for host writes: no `.` / `..`, no other root, no extra
+/// depth, and the file name is fixed by the template.
+pub(crate) fn nats_auth_config_dir_allowed(dir: &str) -> bool {
+    let Some(rest) = dir
+        .strip_prefix(NATS_AUTH_CONFIG_ROOT)
+        .and_then(|r| r.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [stack, member, last] = parts.as_slice() else {
+        return false;
+    };
+    let seg_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    seg_ok(stack) && seg_ok(member) && *last == NATS_AUTH_CONFIG_DIR_NAME
 }
 
 fn templated_host_allowed(host: &str) -> bool {

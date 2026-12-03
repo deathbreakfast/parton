@@ -27,6 +27,7 @@ rand = "0.8"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 crypto_box = { version = "0.9", features = ["std", "seal"] }
 sha2 = { version = "0.10", default-features = false }
+bcrypt = "0.17"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 metrics = "0.24"
