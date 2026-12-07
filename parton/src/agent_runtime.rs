@@ -188,7 +188,33 @@ async fn maybe_enroll_client_cert(config: &AgentRuntimeConfig) {
     };
     match crate::mtls::ensure_identity(&config.endpoint, &config.node_id, &token).await {
         Ok(_) => ENROLL_SETTLED.store(true, Ordering::Relaxed),
-        Err(error) => tracing::warn!(%error, "client certificate enrollment failed; will retry"),
+        Err(error) => {
+            tracing::warn!(%error, "client certificate enrollment failed; will retry");
+            report_enroll_failure_once(&config.endpoint, &token, &format!("{error:#}")).await;
+        }
+    }
+}
+
+/// Last enrollment failure sent to the control plane, so a failure that repeats every beat is
+/// reported once.
+static LAST_REPORTED_ENROLL_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Send `message` to the control plane's report-failure route unless it was the last one sent.
+/// Best effort: a failed report is logged and retried with the next new message.
+async fn report_enroll_failure_once(endpoint: &str, token: &str, message: &str) {
+    let already_sent = LAST_REPORTED_ENROLL_ERROR
+        .lock()
+        .is_ok_and(|last| last.as_deref() == Some(message));
+    if already_sent {
+        return;
+    }
+    match crate::mtls::report_enrollment_failure(endpoint, token, message).await {
+        Ok(()) => {
+            if let Ok(mut last) = LAST_REPORTED_ENROLL_ERROR.lock() {
+                *last = Some(message.to_string());
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not report the enrollment failure"),
     }
 }
 
