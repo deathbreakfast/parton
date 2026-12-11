@@ -8,6 +8,10 @@
 //! `{enrollment_id, token, csr_pem}`, answered by `{cert_pem, chain_pem?}`. `enrollment_id` is the
 //! middle segment of `PARTON_ENROLLMENT_TOKEN` (`ghe.<id>.<secret>`).
 //!
+//! When enrollment fails on the agent's side, [`report_enrollment_failure`] posts
+//! `{enrollment_id, token, error}` to `<heartbeat-origin>/api/parton/enroll/report-failure`, so the
+//! control plane can show the reason on the pending enrollment ticket.
+//!
 //! Files live under `PARTON_STATE_DIR` (default `/etc/parton`): `client.key` (mode 0600),
 //! `client.csr` and `client.crt` (leaf certificate followed by any chain).
 
@@ -18,6 +22,9 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_STATE_DIR: &str = "/etc/parton";
 const SIGN_CSR_PATH: &str = "/api/parton/enroll/sign-csr";
+const REPORT_FAILURE_PATH: &str = "/api/parton/enroll/report-failure";
+/// Longest failure message sent to the control plane, in characters.
+const MAX_REPORTED_ERROR_CHARS: usize = 512;
 
 /// Directory holding the host key, CSR and signed certificate (`PARTON_STATE_DIR`).
 #[must_use]
@@ -125,10 +132,78 @@ pub fn enrollment_id_from_token(token: &str) -> Option<&str> {
 ///
 /// Returns an error when `heartbeat_endpoint` is not an absolute URL.
 pub fn sign_csr_url(heartbeat_endpoint: &str) -> anyhow::Result<String> {
+    enroll_url(heartbeat_endpoint, SIGN_CSR_PATH)
+}
+
+/// Report-failure URL on the same origin as the heartbeat endpoint.
+///
+/// # Errors
+///
+/// Returns an error when `heartbeat_endpoint` is not an absolute URL.
+pub fn report_failure_url(heartbeat_endpoint: &str) -> anyhow::Result<String> {
+    enroll_url(heartbeat_endpoint, REPORT_FAILURE_PATH)
+}
+
+fn enroll_url(heartbeat_endpoint: &str, path: &str) -> anyhow::Result<String> {
     let url = reqwest::Url::parse(heartbeat_endpoint.trim())
         .with_context(|| format!("parse heartbeat URL {heartbeat_endpoint}"))?;
     let origin = url.origin().ascii_serialization();
-    Ok(format!("{origin}{SIGN_CSR_PATH}"))
+    Ok(format!("{origin}{path}"))
+}
+
+#[derive(Serialize)]
+struct ReportFailureRequest<'a> {
+    enrollment_id: &'a str,
+    token: &'a str,
+    error: &'a str,
+}
+
+/// Tell the control plane why this agent could not enroll, so the pending ticket shows it.
+///
+/// The enrollment token authenticates the call, so it works before the agent has a client
+/// certificate. `error` is cut to 512 characters; the control plane redacts it again before
+/// storing it. A 404 or 501 (a control plane without the route) is treated as delivered.
+///
+/// # Errors
+///
+/// Returns an error when the token is malformed, the request fails, or the control plane
+/// answers with another non-success status.
+#[tracing::instrument(skip(heartbeat_endpoint, enrollment_token, error))]
+pub async fn report_enrollment_failure(
+    heartbeat_endpoint: &str,
+    enrollment_token: &str,
+    error: &str,
+) -> anyhow::Result<()> {
+    let enrollment_id = enrollment_id_from_token(enrollment_token)
+        .context("PARTON_ENROLLMENT_TOKEN is not of the form ghe.<id>.<secret>")?;
+    let error: String = error.chars().take(MAX_REPORTED_ERROR_CHARS).collect();
+    let url = report_failure_url(heartbeat_endpoint)?;
+    let client = client_builder()?
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("build HTTP client for report-failure request")?;
+    let response = client
+        .post(&url)
+        .json(&ReportFailureRequest {
+            enrollment_id,
+            token: enrollment_token,
+            error: &error,
+        })
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    let status = response.status();
+    if matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED
+    ) {
+        tracing::debug!(%status, %url, "control plane has no report-failure endpoint");
+        return Ok(());
+    }
+    if !status.is_success() {
+        anyhow::bail!("report-failure refused ({status})");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -263,5 +338,99 @@ mod tests {
             "https://cp.example:8443/api/parton/enroll/sign-csr"
         );
         assert!(sign_csr_url("not a url").is_err());
+    }
+
+    #[test]
+    fn report_failure_url_uses_heartbeat_origin() {
+        assert_eq!(
+            report_failure_url("https://cp.example:8443/api/parton/heartbeat").unwrap(),
+            "https://cp.example:8443/api/parton/enroll/report-failure"
+        );
+    }
+
+    async fn serve_report_failure(
+        status: axum::http::StatusCode,
+    ) -> anyhow::Result<(
+        String,
+        std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        tokio::sync::oneshot::Sender<()>,
+    )> {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+        let app = axum::Router::new().route(
+            REPORT_FAILURE_PATH,
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let seen = seen_in.clone();
+                async move {
+                    *seen.lock().expect("lock") = Some(body);
+                    status
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Ok((format!("http://{addr}/api/parton/heartbeat"), seen, tx))
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn report_enrollment_failure_posts_ticket_and_message() -> anyhow::Result<()> {
+        std::env::remove_var("PARTON_CP_CA_PATH");
+        let (endpoint, seen, stop) =
+            serve_report_failure(axum::http::StatusCode::NO_CONTENT).await?;
+        let long = "x".repeat(600);
+        report_enrollment_failure(&endpoint, "ghe.ticket-1.secret", &long).await?;
+        let body = seen.lock().expect("lock").clone().expect("request seen");
+        assert_eq!(body["enrollment_id"], "ticket-1");
+        assert_eq!(body["token"], "ghe.ticket-1.secret");
+        assert_eq!(
+            body["error"].as_str().map(str::len),
+            Some(MAX_REPORTED_ERROR_CHARS)
+        );
+        let _ = stop.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn report_enrollment_failure_errors_when_refused() -> anyhow::Result<()> {
+        std::env::remove_var("PARTON_CP_CA_PATH");
+        let (endpoint, _seen, stop) =
+            serve_report_failure(axum::http::StatusCode::UNAUTHORIZED).await?;
+        let err = report_enrollment_failure(&endpoint, "ghe.ticket-1.secret", "boom")
+            .await
+            .expect_err("401 is an error");
+        assert!(err.to_string().contains("401"), "{err}");
+        let _ = stop.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn report_enrollment_failure_tolerates_missing_route() -> anyhow::Result<()> {
+        std::env::remove_var("PARTON_CP_CA_PATH");
+        let (endpoint, _seen, stop) =
+            serve_report_failure(axum::http::StatusCode::NOT_FOUND).await?;
+        report_enrollment_failure(&endpoint, "ghe.ticket-1.secret", "boom").await?;
+        let _ = stop.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn report_enrollment_failure_rejects_malformed_token() {
+        assert!(
+            report_enrollment_failure("http://127.0.0.1:9/hb", "not-a-token", "boom")
+                .await
+                .is_err()
+        );
     }
 }
