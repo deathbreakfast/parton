@@ -76,6 +76,7 @@ mod tests {
             object_url: crate::PresignedObjectUrl::default(),
             expected_sha256: String::new(),
             shard: None,
+            config_dir: String::new(),
         }
     }
 

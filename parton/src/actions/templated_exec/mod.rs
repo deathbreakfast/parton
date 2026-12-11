@@ -20,11 +20,14 @@
 //!
 //! Credential-rotation templates ([`TemplatedExecId::PgRotatePassword`],
 //! [`TemplatedExecId::RedisRotatePassword`], [`TemplatedExecId::MongoChangeUserPassword`],
-//! [`TemplatedExecId::ChRotatePassword`], [`TemplatedExecId::NatsAuthReload`]) change the password
-//! a running engine accepts. Apart from the Postgres standby templates, they are the only
-//! templates that take `secret_env_vars`, and only the names
-//! [`TemplatedExecId::rotation_secret_env`] allows. Parton hands the values to
-//! `docker exec --env-file` through a short-lived `0600` file, so they never reach argv.
+//! [`TemplatedExecId::ChRotatePassword`], [`TemplatedExecId::NatsAuthReload`],
+//! [`TemplatedExecId::NatsAuthConfigWrite`]) change the password a running engine accepts. Apart
+//! from the Postgres standby templates, they are the only templates that take `secret_env_vars`,
+//! and only the names [`TemplatedExecId::rotation_secret_env`] allows. Parton hands the values to
+//! `docker exec --env-file` through a short-lived `0600` file, so they never reach argv. The
+//! exception is [`TemplatedExecId::NatsAuthConfigWrite`], which runs on the host: it writes the
+//! NATS auth config into the dir the scratch NATS image bind-mounts, storing only a bcrypt hash
+//! of the new password, and [`TemplatedExecId::NatsAuthReload`] then makes the server re-read it.
 //!
 //! [`TemplatedExecId::PgStandbyBootstrap`] and [`TemplatedExecId::PgStandbyFollow`] accept an
 //! optional `PGPASSWORD` secret env var. When present, it reaches the `pg_basebackup` /
@@ -220,6 +223,7 @@ mod clickhouse_shard_range;
 mod credential_rotate;
 mod mongodb_rs;
 mod mongodb_sharded;
+mod nats_auth_config;
 mod object_transfer;
 mod postgres_bulk_copy;
 mod postgres_logical;
@@ -232,13 +236,14 @@ mod shard_sql;
 
 use super::types::{
     ContainerActionKind, ContainerActionRequest, ContainerActionResponse, TemplatedExecId,
-    ValidatedTemplatedExecParams,
+    ValidatedTemplatedExecParams, ROTATE_NEW_PASSWORD_ENV,
 };
 use clickhouse_bulk_copy::run_ch_shard_bulk_copy;
 use clickhouse_rmt::clickhouse_templated_exec_argv;
 use credential_rotate::{rotation_exec_argv, validate_rotation_secret_env, RotationEnvFile};
 use mongodb_rs::mongodb_templated_exec_argv;
 use mongodb_sharded::mongodb_sharded_templated_exec_argv;
+use nats_auth_config::write_nats_auth_config;
 use object_transfer::{HttpObjectTransfer, ObjectTransfer};
 use postgres_bulk_copy::run_pg_shard_bulk_copy;
 use postgres_logical::{run_pg_logical_dump, run_pg_logical_restore};
@@ -278,22 +283,27 @@ pub(crate) fn run_templated_exec_with_transfer(
         "templated_exec starting"
     );
 
-    // Only rotation and standby templates get past the allowlist with secret env; the file is removed on drop.
-    let env_file = if request.secret_env_vars.is_empty() {
-        None
+    let (success, message, payload_extra) = if template == TemplatedExecId::NatsAuthConfigWrite {
+        // Host-side write: the password goes straight to bcrypt, never to an env file.
+        run_nats_auth_config_write(request, &params)?
     } else {
-        Some(RotationEnvFile::write(request)?)
+        // Only rotation and standby templates get past the allowlist with secret env; the file is removed on drop.
+        let env_file = if request.secret_env_vars.is_empty() {
+            None
+        } else {
+            Some(RotationEnvFile::write(request)?)
+        };
+        let dispatched = dispatch_templated_exec(
+            container_ref,
+            template,
+            &params,
+            env_file.as_ref().map(RotationEnvFile::path),
+            runner,
+            transfer,
+        );
+        drop(env_file);
+        dispatched?
     };
-    let dispatched = dispatch_templated_exec(
-        container_ref,
-        template,
-        &params,
-        env_file.as_ref().map(RotationEnvFile::path),
-        runner,
-        transfer,
-    );
-    drop(env_file);
-    let (success, message, payload_extra) = dispatched?;
 
     if success {
         tracing::info!(
@@ -320,6 +330,27 @@ pub(crate) fn run_templated_exec_with_transfer(
         message: message.to_string(),
         payload: payload_extra,
     })
+}
+
+/// [`TemplatedExecId::NatsAuthConfigWrite`]: bootstrap or rotate `nats-auth.conf` on the host.
+fn run_nats_auth_config_write(
+    request: &ContainerActionRequest,
+    params: &ValidatedTemplatedExecParams,
+) -> anyhow::Result<(bool, &'static str, serde_json::Value)> {
+    let new_password = request
+        .secret_env_vars
+        .iter()
+        .find(|v| v.name.trim() == ROTATE_NEW_PASSWORD_ENV)
+        .map(|v| v.value.as_str());
+    let outcome = write_nats_auth_config(&params.config_dir, new_password)?;
+    Ok((
+        true,
+        "nats_auth_config_write ok",
+        serde_json::json!({
+            "template": TemplatedExecId::NatsAuthConfigWrite.as_str(),
+            "outcome": outcome.as_str(),
+        }),
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -534,6 +565,9 @@ fn dispatch_templated_exec(
                 }),
             )
         }
+        TemplatedExecId::NatsAuthConfigWrite => {
+            anyhow::bail!("nats_auth_config_write runs on the host, not through docker")
+        }
         TemplatedExecId::PgShardBulkCopy => {
             let (success, message, output) = run_pg_shard_bulk_copy(container_ref, params, runner)?;
             (
@@ -573,6 +607,10 @@ mod tests;
 #[cfg(test)]
 #[path = "credential_rotate_tests.rs"]
 mod credential_rotate_tests;
+
+#[cfg(test)]
+#[path = "nats_auth_config_exec_tests.rs"]
+mod nats_auth_config_exec_tests;
 
 #[cfg(test)]
 #[path = "shard_tests.rs"]
