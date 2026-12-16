@@ -129,6 +129,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = migrate_keys_argv("redis-1", &p, &["a".into(), "b".into()]);
         assert!(args.iter().any(|a| a == "MIGRATE"));

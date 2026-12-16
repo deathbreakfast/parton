@@ -22,8 +22,8 @@
 //! [`TemplatedExecId::RedisRotatePassword`], [`TemplatedExecId::MongoChangeUserPassword`],
 //! [`TemplatedExecId::ChRotatePassword`], [`TemplatedExecId::NatsAuthReload`],
 //! [`TemplatedExecId::NatsAuthConfigWrite`]) change the password a running engine accepts. Apart
-//! from the Postgres standby templates, they are the only templates that take `secret_env_vars`,
-//! and only the names [`TemplatedExecId::rotation_secret_env`] allows. Parton hands the values to
+//! from the Postgres standby and NATS mirror templates, they are the only templates that take
+//! `secret_env_vars`, and only the names [`TemplatedExecId::rotation_secret_env`] allows. Parton hands the values to
 //! `docker exec --env-file` through a short-lived `0600` file, so they never reach argv. The
 //! exception is [`TemplatedExecId::NatsAuthConfigWrite`], which runs on the host: it writes the
 //! NATS auth config into the dir the scratch NATS image bind-mounts, storing only a bcrypt hash
@@ -39,6 +39,19 @@
 //! presigned URL in `object_url`. Parton streams the bytes between `docker exec` and a plain HTTP
 //! `PUT` / `GET` on the host, hashing them on the way, so the payload carries no storage key and
 //! the Postgres image needs no HTTP client. The URL never reaches logs, errors or responses.
+//!
+//! Cross-cell templates: [`TemplatedExecId::MongoRsAddMember`] adds a replica-set member with a
+//! given priority and votes (a peer-cell member at priority 0 and 0 votes), and
+//! [`TemplatedExecId::MongoRsReconfigMember`] raises them on a cross-cell promote, with an
+//! optional forced reconfig when the primary's cell has no majority left.
+//! [`TemplatedExecId::NatsStreamMirrorAdd`] creates a `JetStream` mirror through a peer-cell NATS
+//! server and [`TemplatedExecId::NatsStreamMirrorRemove`] removes the mirror config so the stream
+//! takes writes. Both run the `nats` CLI from a one-shot
+//! [`NATS_HELPER_IMAGE`](crate::NATS_HELPER_IMAGE) container on the NATS container's network, with
+//! an optional [`NATS_PASSWORD_ENV`](crate::NATS_PASSWORD_ENV) secret env var.
+//! [`TemplatedExecId::PgReplicationLag`] and [`TemplatedExecId::RedisReplicationLag`] read a
+//! member's replication lag and return parsed fields, `lag_secs` among them, in the response
+//! payload.
 //!
 //! The control plane / orchestrator owns role swap and reconcile orchestration; deploy,
 //! [`GrowFs`](crate::GrowFsSpec), and diagnostic action kinds live in sibling modules.
@@ -216,6 +229,73 @@
 //! };
 //! let _ = dump;
 //! ```
+//!
+//! Add a peer-cell `MongoDB` member that can neither vote nor become primary, then raise it on a
+//! cross-cell promote:
+//!
+//! ```no_run
+//! use parton::{MongoMemberParam, TemplatedExecId, TemplatedExecParams, TemplatedExecSpec};
+//!
+//! let add = TemplatedExecSpec {
+//!     template: TemplatedExecId::MongoRsAddMember,
+//!     params: TemplatedExecParams {
+//!         primary_host: "10.1.0.7".into(),
+//!         mongo_member: Some(MongoMemberParam { priority: 0, votes: 0, force: false }),
+//!         ..Default::default()
+//!     },
+//! };
+//! let promote = TemplatedExecSpec {
+//!     template: TemplatedExecId::MongoRsReconfigMember,
+//!     params: TemplatedExecParams {
+//!         primary_host: "10.1.0.7".into(),
+//!         mongo_member: Some(MongoMemberParam { priority: 2, votes: 1, force: true }),
+//!         ..Default::default()
+//!     },
+//! };
+//! let _ = (add, promote);
+//! ```
+//!
+//! Mirror the `orders` stream into a peer-cell server, then make the mirror writable:
+//!
+//! ```no_run
+//! use parton::{NatsStreamParam, TemplatedExecId, TemplatedExecParams, TemplatedExecSpec};
+//!
+//! let mirror = TemplatedExecSpec {
+//!     template: TemplatedExecId::NatsStreamMirrorAdd,
+//!     params: TemplatedExecParams {
+//!         nats_stream: Some(NatsStreamParam {
+//!             stream: "orders".into(),
+//!             domain: "cell-a".into(),
+//!             ..Default::default()
+//!         }),
+//!         ..Default::default()
+//!     },
+//! };
+//! let writable = TemplatedExecSpec {
+//!     template: TemplatedExecId::NatsStreamMirrorRemove,
+//!     params: TemplatedExecParams {
+//!         nats_stream: Some(NatsStreamParam {
+//!             stream: "orders".into(),
+//!             subjects: vec!["orders.>".into()],
+//!             ..Default::default()
+//!         }),
+//!         ..Default::default()
+//!     },
+//! };
+//! let _ = (mirror, writable);
+//! ```
+//!
+//! Read a Postgres standby's lag; the payload's `lag_secs` is a number, or `null` on a primary:
+//!
+//! ```no_run
+//! use parton::{TemplatedExecId, TemplatedExecParams, TemplatedExecSpec};
+//!
+//! let lag = TemplatedExecSpec {
+//!     template: TemplatedExecId::PgReplicationLag,
+//!     params: TemplatedExecParams::default(),
+//! };
+//! let _ = lag;
+//! ```
 
 mod clickhouse_bulk_copy;
 mod clickhouse_rmt;
@@ -224,6 +304,7 @@ mod credential_rotate;
 mod mongodb_rs;
 mod mongodb_sharded;
 mod nats_auth_config;
+mod nats_stream_mirror;
 mod object_transfer;
 mod postgres_bulk_copy;
 mod postgres_logical;
@@ -231,6 +312,7 @@ mod postgres_shard_range;
 mod postgres_standby;
 mod redis_migrate_keys;
 mod registry;
+mod replication_lag;
 mod runner;
 mod shard_sql;
 
@@ -244,12 +326,14 @@ use credential_rotate::{rotation_exec_argv, validate_rotation_secret_env, Rotati
 use mongodb_rs::mongodb_templated_exec_argv;
 use mongodb_sharded::mongodb_sharded_templated_exec_argv;
 use nats_auth_config::write_nats_auth_config;
+use nats_stream_mirror::{run_nats_stream_mirror_add, run_nats_stream_mirror_remove};
 use object_transfer::{HttpObjectTransfer, ObjectTransfer};
 use postgres_bulk_copy::run_pg_shard_bulk_copy;
 use postgres_logical::{run_pg_logical_dump, run_pg_logical_restore};
 use postgres_standby::{run_standby_bootstrap, run_standby_follow};
 use redis_migrate_keys::run_migrate_slot_keys;
 use registry::{classify_promote_outcome, promote_exec_argv, redis_templated_exec_argv};
+use replication_lag::{run_pg_replication_lag, run_redis_replication_lag};
 use runner::{DockerCliRunner, ProcessDockerCliRunner};
 use shard_sql::run_shard_exec;
 
@@ -422,6 +506,8 @@ fn dispatch_templated_exec(
         }
         TemplatedExecId::MongoRsInitiate
         | TemplatedExecId::MongoRsAdd
+        | TemplatedExecId::MongoRsAddMember
+        | TemplatedExecId::MongoRsReconfigMember
         | TemplatedExecId::MongoRsStepDown => {
             let argv = mongodb_templated_exec_argv(container_ref, template, params);
             let output = runner.run(&argv)?;
@@ -565,6 +651,14 @@ fn dispatch_templated_exec(
                 }),
             )
         }
+        TemplatedExecId::NatsStreamMirrorAdd => {
+            run_nats_stream_mirror_add(container_ref, params, env_file, runner)?
+        }
+        TemplatedExecId::NatsStreamMirrorRemove => {
+            run_nats_stream_mirror_remove(container_ref, params, env_file, runner)?
+        }
+        TemplatedExecId::PgReplicationLag => run_pg_replication_lag(container_ref, params, runner)?,
+        TemplatedExecId::RedisReplicationLag => run_redis_replication_lag(container_ref, runner)?,
         TemplatedExecId::NatsAuthConfigWrite => {
             anyhow::bail!("nats_auth_config_write runs on the host, not through docker")
         }
@@ -615,3 +709,7 @@ mod nats_auth_config_exec_tests;
 #[cfg(test)]
 #[path = "shard_tests.rs"]
 mod shard_tests;
+
+#[cfg(test)]
+#[path = "cross_cell_tests.rs"]
+mod cross_cell_tests;
