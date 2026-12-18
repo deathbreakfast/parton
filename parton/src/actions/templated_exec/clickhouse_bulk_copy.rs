@@ -89,6 +89,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = clickhouse_peer_argv("ch-src", &p, CREATE_TABLE_SQL);
         assert_eq!(args[0], "exec");
@@ -113,6 +115,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = clickhouse_remote_insert_argv("ch-src", &p);
         assert_eq!(args[0], "exec");

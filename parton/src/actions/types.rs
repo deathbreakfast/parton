@@ -276,6 +276,49 @@ pub enum TemplatedExecId {
     /// Delete the range's rows (synchronous `ALTER TABLE … DELETE`), then drop its fence. Safe
     /// to repeat. Requires `shard_table` and `key_range`.
     ChShardSourceRangeDelete,
+    /// `rs.add({host, priority, votes})` via `mongosh --eval` (run on the primary).
+    ///
+    /// Adds a member with the priority and votes in [`TemplatedExecParams::mongo_member`], e.g. a
+    /// peer-cell member at priority 0 and 0 votes. Requires peer `primary_host` / `primary_port`
+    /// (default `27017`). A host that is already a member succeeds with `already_member`; use
+    /// [`MongoRsReconfigMember`](Self::MongoRsReconfigMember) to change its settings.
+    MongoRsAddMember,
+    /// Set one member's priority and votes with `rs.reconfig` (the cross-cell promote step).
+    ///
+    /// `primary_host` / `primary_port` name the member to change. Without
+    /// [`MongoMemberParam::force`] it runs on the primary. With `force` it runs
+    /// `rs.reconfig(conf, {force: true})` on the member it targets, for when the primary's cell is
+    /// gone and no majority is left. Fails with `member_not_found` when the host is not in
+    /// `rs.conf()`; a member that already has these settings succeeds unchanged.
+    MongoRsReconfigMember,
+    /// Create a `JetStream` stream that mirrors a stream, through a peer-cell NATS server.
+    ///
+    /// Runs the `nats` CLI from a one-shot [`NATS_HELPER_IMAGE`] container that shares the NATS
+    /// container's network namespace (the NATS image is scratch), and sends a raw
+    /// `$JS.API.STREAM.CREATE` request built from [`TemplatedExecParams::nats_stream`]. An existing
+    /// stream that already mirrors the same source succeeds with `already_mirrored`. Optional
+    /// [`NATS_PASSWORD_ENV`] secret env logs in as `nucleus`.
+    NatsStreamMirrorAdd,
+    /// Remove a stream's mirror config so it takes writes on `subjects` (the cross-cell switch).
+    ///
+    /// Reads the stream config, drops `mirror`, sets `subjects` and sends
+    /// `$JS.API.STREAM.UPDATE`. A stream with no mirror succeeds with `already_writable`. Servers
+    /// that refuse to change a mirror config fail with `update_refused`. Same helper and secret
+    /// env as [`NatsStreamMirrorAdd`](Self::NatsStreamMirrorAdd).
+    NatsStreamMirrorRemove,
+    /// Read this Postgres member's replication lag with one fixed `psql` query.
+    ///
+    /// The response payload carries `in_recovery`, `wal_receiver_status`, `receive_lsn`,
+    /// `replay_lsn` and `lag_secs`. `lag_secs` is `0` when the WAL receiver is streaming and
+    /// replay has caught up with what it received, otherwise the seconds since the last replayed
+    /// transaction, and `null` on a primary. `user` defaults to `nucleus`.
+    PgReplicationLag,
+    /// Read this Redis member's replication state from `INFO replication`.
+    ///
+    /// The response payload carries `role` (`master` / `replica`), `link_up`,
+    /// `sync_in_progress`, `repl_offset` and `lag_secs`. Redis has no "seconds behind" figure, so
+    /// `lag_secs` is `master_last_io_seconds_ago` while the link is up and `null` otherwise.
+    RedisReplicationLag,
 }
 
 /// Secret env var carrying the password an engine should accept after a rotation template.
@@ -288,6 +331,14 @@ pub const STANDBY_REPL_PASSWORD_ENV: &str = "PGPASSWORD";
 
 /// Secret env var carrying the password the engine accepts now (used to authenticate).
 pub const ROTATE_OLD_PASSWORD_ENV: &str = "PARTON_ROTATE_OLD_PASSWORD";
+
+/// Optional secret env var on the NATS mirror templates: the `nucleus` user's current password.
+///
+/// The `nats` CLI in the helper container reads it from its environment.
+pub const NATS_PASSWORD_ENV: &str = "NATS_PASSWORD";
+
+/// Image the NATS mirror templates run the `nats` CLI from (the NATS server image is scratch).
+pub const NATS_HELPER_IMAGE: &str = "docker.io/natsio/nats-box:0.20.2";
 
 impl TemplatedExecId {
     /// Stable wire / log label.
@@ -345,6 +396,12 @@ impl TemplatedExecId {
             Self::ChShardFenceSet => "ch_shard_fence_set",
             Self::ChShardFenceLift => "ch_shard_fence_lift",
             Self::ChShardSourceRangeDelete => "ch_shard_source_range_delete",
+            Self::MongoRsAddMember => "mongo_rs_add_member",
+            Self::MongoRsReconfigMember => "mongo_rs_reconfig_member",
+            Self::NatsStreamMirrorAdd => "nats_stream_mirror_add",
+            Self::NatsStreamMirrorRemove => "nats_stream_mirror_remove",
+            Self::PgReplicationLag => "pg_replication_lag",
+            Self::RedisReplicationLag => "redis_replication_lag",
         }
     }
 
@@ -373,21 +430,23 @@ impl TemplatedExecId {
 
     /// Secret env allowlist for templates that take secret env: `(required, optional)` names.
     ///
-    /// Credential-rotation templates and the Postgres standby templates (optional
-    /// `STANDBY_REPL_PASSWORD_ENV`). Returns `None` for every other template, which must not
-    /// carry secret env.
+    /// Credential-rotation templates, the Postgres standby templates (optional
+    /// `STANDBY_REPL_PASSWORD_ENV`) and the NATS mirror templates (optional [`NATS_PASSWORD_ENV`]).
+    /// Returns `None` for every other template, which must not carry secret env.
     #[must_use]
     pub fn rotation_secret_env(self) -> Option<(&'static [&'static str], &'static [&'static str])> {
         const NEW: &[&str] = &[ROTATE_NEW_PASSWORD_ENV];
         const OLD: &[&str] = &[ROTATE_OLD_PASSWORD_ENV];
         const BOTH: &[&str] = &[ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV];
         const REPL: &[&str] = &[STANDBY_REPL_PASSWORD_ENV];
+        const NATS: &[&str] = &[NATS_PASSWORD_ENV];
         match self {
             Self::PgStandbyBootstrap | Self::PgStandbyFollow => Some((&[], REPL)),
             Self::PgRotatePassword | Self::ChRotatePassword => Some((NEW, OLD)),
             Self::RedisRotatePassword | Self::MongoChangeUserPassword => Some((BOTH, &[])),
             Self::NatsAuthReload => Some((&[], &[])),
             Self::NatsAuthConfigWrite => Some((&[], NEW)),
+            Self::NatsStreamMirrorAdd | Self::NatsStreamMirrorRemove => Some((&[], NATS)),
             _ => None,
         }
     }
@@ -408,6 +467,8 @@ impl TemplatedExecId {
                 | Self::ChRmtFollow
                 | Self::MongoRsInitiate
                 | Self::MongoRsAdd
+                | Self::MongoRsAddMember
+                | Self::MongoRsReconfigMember
                 | Self::MongoConfigRsInitiate
                 | Self::MongoConfigRsAdd
                 | Self::MongoAddShard
@@ -422,6 +483,21 @@ impl TemplatedExecId {
     #[must_use]
     pub fn requires_object_url(self) -> bool {
         matches!(self, Self::PgLogicalDump | Self::PgLogicalRestore)
+    }
+
+    /// Whether [`TemplatedExecParams`] must include [`TemplatedExecParams::mongo_member`].
+    #[must_use]
+    pub fn requires_mongo_member(self) -> bool {
+        matches!(self, Self::MongoRsAddMember | Self::MongoRsReconfigMember)
+    }
+
+    /// Whether [`TemplatedExecParams`] must include [`TemplatedExecParams::nats_stream`].
+    #[must_use]
+    pub fn requires_nats_stream(self) -> bool {
+        matches!(
+            self,
+            Self::NatsStreamMirrorAdd | Self::NatsStreamMirrorRemove
+        )
     }
 
     /// Whether `user` carries a Mongo replica-set / shard name (restricted charset).
@@ -488,6 +564,8 @@ impl TemplatedExecId {
             | Self::ChShardRangeDigest => 9000,
             Self::MongoRsInitiate
             | Self::MongoRsAdd
+            | Self::MongoRsAddMember
+            | Self::MongoRsReconfigMember
             | Self::MongoConfigRsInitiate
             | Self::MongoConfigRsAdd
             | Self::MongoAddShard => 27017,
@@ -546,6 +624,127 @@ impl From<&str> for PresignedObjectUrl {
     }
 }
 
+/// Max priority [`MongoMemberParam::priority`] accepts (`MongoDB`'s own limit).
+pub const MONGO_MEMBER_MAX_PRIORITY: u16 = 1000;
+
+/// Member settings for [`TemplatedExecId::MongoRsAddMember`] and
+/// [`TemplatedExecId::MongoRsReconfigMember`].
+///
+/// `priority` is `0..=1000` and `votes` is `0` or `1`. A member with a priority above `0` must
+/// vote, as `MongoDB` requires.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MongoMemberParam {
+    /// Election priority (`0` never becomes primary).
+    pub priority: u16,
+    /// Votes (`0` or `1`).
+    pub votes: u8,
+    /// Reconfig only: `rs.reconfig(conf, {force: true})` on the targeted member, for when no
+    /// majority is left. Rejected on add.
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl MongoMemberParam {
+    fn validate(self, template: TemplatedExecId) -> anyhow::Result<Self> {
+        if self.priority > MONGO_MEMBER_MAX_PRIORITY
+            || self.votes > 1
+            || (self.priority > 0 && self.votes == 0)
+            || (self.force && !matches!(template, TemplatedExecId::MongoRsReconfigMember))
+        {
+            anyhow::bail!("mongo_member_invalid");
+        }
+        Ok(self)
+    }
+}
+
+/// Max subjects [`NatsStreamParam::subjects`] accepts.
+const NATS_MAX_SUBJECTS: usize = 64;
+
+/// Stream names for the NATS mirror templates.
+///
+/// Names and `domain` are `[A-Za-z0-9_-]`, at most 64 characters. `subjects` tokens are
+/// `[A-Za-z0-9_-]`, `*`, or a final `>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NatsStreamParam {
+    /// Stream on this server: the mirror to create, or the mirror to make writable.
+    pub stream: String,
+    /// Add only: stream to mirror (defaults to `stream`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Add only: `JetStream` domain of the source server (mirror `external.api` is
+    /// `$JS.<domain>.API`). Empty means the source is in this server's domain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+    /// Remove only (required there): subjects the stream takes writes on once it is no longer a
+    /// mirror. Must be empty on add, since a mirror has no subjects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<String>,
+}
+
+impl NatsStreamParam {
+    fn validate(&self, template: TemplatedExecId) -> anyhow::Result<Self> {
+        let stream = self.stream.trim();
+        if !nats_name_allowed(stream) {
+            anyhow::bail!("nats_stream_invalid");
+        }
+        let add = matches!(template, TemplatedExecId::NatsStreamMirrorAdd);
+        let source = self.source.trim();
+        let domain = self.domain.trim();
+        let (source, domain) = if add {
+            let source = if source.is_empty() { stream } else { source };
+            if !nats_name_allowed(source) || (!domain.is_empty() && !nats_name_allowed(domain)) {
+                anyhow::bail!("nats_stream_invalid");
+            }
+            (source.to_string(), domain.to_string())
+        } else {
+            if !source.is_empty() || !domain.is_empty() {
+                anyhow::bail!("nats_stream_invalid");
+            }
+            (String::new(), String::new())
+        };
+        let subjects: Vec<String> = self.subjects.iter().map(|s| s.trim().to_string()).collect();
+        let subjects_ok = if add {
+            subjects.is_empty()
+        } else {
+            !subjects.is_empty()
+                && subjects.len() <= NATS_MAX_SUBJECTS
+                && subjects.iter().all(|s| nats_subject_allowed(s))
+        };
+        if !subjects_ok {
+            anyhow::bail!("nats_subjects_invalid");
+        }
+        Ok(Self {
+            stream: stream.to_string(),
+            source,
+            domain,
+            subjects,
+        })
+    }
+}
+
+fn nats_name_allowed(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn nats_subject_allowed(subject: &str) -> bool {
+    if subject.is_empty() || subject.len() > 255 {
+        return false;
+    }
+    let tokens: Vec<&str> = subject.split('.').collect();
+    let last = tokens.len() - 1;
+    tokens.iter().enumerate().all(|(i, t)| {
+        *t == "*"
+            || (*t == ">" && i == last)
+            || (!t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    })
+}
+
 /// Typed parameters for standby / Redis / CLUSTER templates.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TemplatedExecParams {
@@ -587,6 +786,12 @@ pub struct TemplatedExecParams {
     /// Host dir [`TemplatedExecId::NatsAuthConfigWrite`] writes `nats-auth.conf` into.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub config_dir: String,
+    /// Member priority and votes for the Mongo add-member / reconfig-member templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mongo_member: Option<MongoMemberParam>,
+    /// Stream names for the NATS mirror templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_stream: Option<NatsStreamParam>,
 }
 
 impl TemplatedExecParams {
@@ -596,7 +801,9 @@ impl TemplatedExecParams {
     ///
     /// `primary_host_empty` / `primary_host_invalid` / `user_invalid` /
     /// `cluster_node_id_empty` / `cluster_node_id_invalid` / `slot_range_invalid` /
-    /// `object_url_empty` / `object_url_invalid` / `expected_sha256_invalid`.
+    /// `object_url_empty` / `object_url_invalid` / `expected_sha256_invalid` /
+    /// `mongo_member_missing` / `mongo_member_invalid` / `nats_stream_missing` /
+    /// `nats_stream_invalid` / `nats_subjects_invalid`.
     pub fn validate_for(
         &self,
         template: TemplatedExecId,
@@ -632,6 +839,23 @@ impl TemplatedExecParams {
         let expected_sha256 = self.validate_expected_sha256(template)?;
         let shard = self.validate_shard_target(template)?;
         let config_dir = self.validate_config_dir(template)?;
+        let mongo_member = if template.requires_mongo_member() {
+            let member = self
+                .mongo_member
+                .ok_or_else(|| anyhow::anyhow!("mongo_member_missing"))?;
+            Some(member.validate(template)?)
+        } else {
+            None
+        };
+        let nats_stream = if template.requires_nats_stream() {
+            let stream = self
+                .nats_stream
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("nats_stream_missing"))?;
+            Some(stream.validate(template)?)
+        } else {
+            None
+        };
 
         // Testing Postgres promote, logical dump / restore and the Postgres shard templates: same
         // default user as standby (`nucleus`); allow override.
@@ -640,6 +864,7 @@ impl TemplatedExecParams {
             TemplatedExecId::PgPromote
                 | TemplatedExecId::PgLogicalDump
                 | TemplatedExecId::PgLogicalRestore
+                | TemplatedExecId::PgReplicationLag
         ) || matches!(template.shard_exec(), Some((ShardEngine::Postgres, _)))
         {
             let u = self.user.trim();
@@ -664,6 +889,8 @@ impl TemplatedExecParams {
             expected_sha256,
             shard,
             config_dir,
+            mongo_member,
+            nats_stream,
         })
     }
 
@@ -918,6 +1145,10 @@ pub struct ValidatedTemplatedExecParams {
     pub shard: Option<ValidatedShardTarget>,
     /// Validated NATS auth config dir (empty when unused).
     pub config_dir: String,
+    /// Validated member settings (Mongo add-member / reconfig-member only).
+    pub mongo_member: Option<MongoMemberParam>,
+    /// Validated stream names, `source` defaulted (NATS mirror templates only).
+    pub nats_stream: Option<NatsStreamParam>,
 }
 
 /// Host root every [`TemplatedExecId::NatsAuthConfigWrite`] `config_dir` sits under.

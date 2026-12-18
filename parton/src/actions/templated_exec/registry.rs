@@ -93,7 +93,13 @@ pub(crate) fn promote_exec_argv(
         | TemplatedExecId::ChShardTableRows
         | TemplatedExecId::ChShardFenceSet
         | TemplatedExecId::ChShardFenceLift
-        | TemplatedExecId::ChShardSourceRangeDelete => Vec::new(),
+        | TemplatedExecId::ChShardSourceRangeDelete
+        | TemplatedExecId::MongoRsAddMember
+        | TemplatedExecId::MongoRsReconfigMember
+        | TemplatedExecId::NatsStreamMirrorAdd
+        | TemplatedExecId::NatsStreamMirrorRemove
+        | TemplatedExecId::PgReplicationLag
+        | TemplatedExecId::RedisReplicationLag => Vec::new(),
     }
 }
 
@@ -225,10 +231,19 @@ fn promote_success_message(id: TemplatedExecId) -> &'static str {
         TemplatedExecId::ChShardFenceSet => "ch_shard_fence_set ok",
         TemplatedExecId::ChShardFenceLift => "ch_shard_fence_lift ok",
         TemplatedExecId::ChShardSourceRangeDelete => "ch_shard_source_range_delete ok",
+        TemplatedExecId::MongoRsAddMember => "mongo_rs_add_member ok",
+        TemplatedExecId::MongoRsReconfigMember => "mongo_rs_reconfig_member ok",
+        TemplatedExecId::NatsStreamMirrorAdd => "nats_stream_mirror_add ok",
+        TemplatedExecId::NatsStreamMirrorRemove => "nats_stream_mirror_remove ok",
+        TemplatedExecId::PgReplicationLag => "pg_replication_lag ok",
+        TemplatedExecId::RedisReplicationLag => "redis_replication_lag ok",
     }
 }
 
 fn classify_promote_failure(id: TemplatedExecId, lower: &str) -> (bool, &'static str) {
+    if let Some(outcome) = classify_mongo_member_failure(id, lower) {
+        return outcome;
+    }
     match id {
         TemplatedExecId::PgPromote if postgres_idempotent_ok(lower) => {
             (true, "pg_promote already_primary")
@@ -335,6 +350,12 @@ fn classify_promote_failure(id: TemplatedExecId, lower: &str) -> (bool, &'static
         TemplatedExecId::ChShardFenceSet => (false, "ch_shard_fence_set failed"),
         TemplatedExecId::ChShardFenceLift => (false, "ch_shard_fence_lift failed"),
         TemplatedExecId::ChShardSourceRangeDelete => (false, "ch_shard_source_range_delete failed"),
+        TemplatedExecId::MongoRsAddMember => (false, "mongo_rs_add_member failed"),
+        TemplatedExecId::MongoRsReconfigMember => (false, "mongo_rs_reconfig_member failed"),
+        TemplatedExecId::NatsStreamMirrorAdd => (false, "nats_stream_mirror_add failed"),
+        TemplatedExecId::NatsStreamMirrorRemove => (false, "nats_stream_mirror_remove failed"),
+        TemplatedExecId::PgReplicationLag => (false, "pg_replication_lag failed"),
+        TemplatedExecId::RedisReplicationLag => (false, "redis_replication_lag failed"),
     }
 }
 
@@ -376,6 +397,37 @@ fn mongo_rs_idempotent_ok(lower: &str) -> bool {
 
 fn mongo_rs_add_idempotent_ok(lower: &str) -> bool {
     lower.contains("already a member") || lower.contains("found two member")
+}
+
+/// Specific outcomes for the cross-cell Mongo member templates; `None` falls through to `failed`.
+fn classify_mongo_member_failure(id: TemplatedExecId, lower: &str) -> Option<(bool, &'static str)> {
+    Some(match id {
+        TemplatedExecId::MongoRsAddMember if mongo_rs_add_idempotent_ok(lower) => {
+            (true, "mongo_rs_add_member already_member")
+        }
+        TemplatedExecId::MongoRsReconfigMember if lower.contains("member_not_found") => {
+            (false, "mongo_rs_reconfig_member member_not_found")
+        }
+        TemplatedExecId::MongoRsAddMember | TemplatedExecId::MongoRsReconfigMember
+            if mongo_not_primary(lower) =>
+        {
+            (
+                false,
+                if matches!(id, TemplatedExecId::MongoRsAddMember) {
+                    "mongo_rs_add_member not_primary"
+                } else {
+                    "mongo_rs_reconfig_member not_primary"
+                },
+            )
+        }
+        _ => return None,
+    })
+}
+
+fn mongo_not_primary(lower: &str) -> bool {
+    lower.contains("notwritableprimary")
+        || lower.contains("not primary")
+        || lower.contains("notmaster")
 }
 
 fn mongo_rs_step_down_idempotent_ok(lower: &str) -> bool {
@@ -535,6 +587,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisReplicaof, &p);
         assert_eq!(&args[2..], ["redis-cli", "REPLICAOF", "10.0.0.5", "6379"]);
@@ -555,6 +609,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMeet, &p);
         assert_eq!(
@@ -577,6 +633,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSlotsAssign, &p);
@@ -600,6 +658,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMigrate, &p);
         assert_eq!(
@@ -629,6 +689,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMyId, &p);
         assert_eq!(&args[2..], ["redis-cli", "CLUSTER", "MYID"]);
@@ -648,6 +710,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSetslotImporting, &p);
@@ -678,6 +742,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = pg_basebackup_argv("pg-1", &p, None);
         assert!(args.iter().any(|a| a == "pg_basebackup"));
@@ -705,6 +771,8 @@ mod tests {
             expected_sha256: String::new(),
             shard: None,
             config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let file = Path::new("/tmp/x.env");
         for args in [
