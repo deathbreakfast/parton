@@ -157,7 +157,7 @@ authorization {{
 /// `root` itself may be a symlink (it's a fixed path an operator can relocate); anything below it
 /// that is a symlink is refused before anything is created past it. Parents keep the default
 /// mode (other bind mounts share them); the leaf is `0700`, including when it already existed.
-fn create_config_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn create_config_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(root).map_err(|_| anyhow::anyhow!("config_dir_create_failed"))?;
     let rel = dir
         .strip_prefix(root)
@@ -229,7 +229,7 @@ fn set_owner_only(path: &Path) -> anyhow::Result<()> {
 }
 
 /// `create_new` (never follows or reuses an existing path) with mode `0600`.
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

@@ -329,10 +329,10 @@ pub use actions::{
     validate_deploy_secret_env_vars, write_deploy_secret_env_file, ContainerActionExecutor,
     ContainerActionKind, ContainerActionRequest, ContainerActionResponse, ContainerHealthCheck,
     DiagnosticMode, DiagnosticSpec, DockerCliActionExecutor, GrowFsSpec, MongoMemberParam,
-    NatsStreamParam, PresignedObjectUrl, ResourceLimits, SecretEnvVar, TemplatedExecId,
-    TemplatedExecParams, TemplatedExecSpec, VolumeMount, WireguardPeerSpec,
-    MONGO_MEMBER_MAX_PRIORITY, NATS_HELPER_IMAGE, NATS_PASSWORD_ENV, ROTATE_NEW_PASSWORD_ENV,
-    ROTATE_OLD_PASSWORD_ENV,
+    NatsLeafParam, NatsStreamParam, PresignedObjectUrl, ResourceLimits, SecretEnvVar,
+    TemplatedExecId, TemplatedExecParams, TemplatedExecSpec, VolumeMount, WireguardPeerSpec,
+    MONGO_MEMBER_MAX_PRIORITY, NATS_HELPER_IMAGE, NATS_LEAF_MAX_REMOTES, NATS_PASSWORD_ENV,
+    ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV,
 };
 pub use actions::{shard_hash_bucket, ShardKeyRangeParam, ShardTableRef};
 pub use agent_runtime::{

@@ -131,6 +131,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = migrate_keys_argv("redis-1", &p, &["a".into(), "b".into()]);
         assert!(args.iter().any(|a| a == "MIGRATE"));
