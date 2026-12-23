@@ -79,6 +79,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         }
     }
 

@@ -99,7 +99,8 @@ pub(crate) fn promote_exec_argv(
         | TemplatedExecId::NatsStreamMirrorAdd
         | TemplatedExecId::NatsStreamMirrorRemove
         | TemplatedExecId::PgReplicationLag
-        | TemplatedExecId::RedisReplicationLag => Vec::new(),
+        | TemplatedExecId::RedisReplicationLag
+        | TemplatedExecId::NatsLeafConfigWrite => Vec::new(),
     }
 }
 
@@ -237,6 +238,7 @@ fn promote_success_message(id: TemplatedExecId) -> &'static str {
         TemplatedExecId::NatsStreamMirrorRemove => "nats_stream_mirror_remove ok",
         TemplatedExecId::PgReplicationLag => "pg_replication_lag ok",
         TemplatedExecId::RedisReplicationLag => "redis_replication_lag ok",
+        TemplatedExecId::NatsLeafConfigWrite => "nats_leaf_config_write ok",
     }
 }
 
@@ -356,6 +358,7 @@ fn classify_promote_failure(id: TemplatedExecId, lower: &str) -> (bool, &'static
         TemplatedExecId::NatsStreamMirrorRemove => (false, "nats_stream_mirror_remove failed"),
         TemplatedExecId::PgReplicationLag => (false, "pg_replication_lag failed"),
         TemplatedExecId::RedisReplicationLag => (false, "redis_replication_lag failed"),
+        TemplatedExecId::NatsLeafConfigWrite => (false, "nats_leaf_config_write failed"),
     }
 }
 
@@ -589,6 +592,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisReplicaof, &p);
         assert_eq!(&args[2..], ["redis-cli", "REPLICAOF", "10.0.0.5", "6379"]);
@@ -611,6 +615,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMeet, &p);
         assert_eq!(
@@ -635,6 +640,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSlotsAssign, &p);
@@ -660,6 +666,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMigrate, &p);
         assert_eq!(
@@ -691,6 +698,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMyId, &p);
         assert_eq!(&args[2..], ["redis-cli", "CLUSTER", "MYID"]);
@@ -712,6 +720,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSetslotImporting, &p);
@@ -744,6 +753,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = pg_basebackup_argv("pg-1", &p, None);
         assert!(args.iter().any(|a| a == "pg_basebackup"));
@@ -773,6 +783,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let file = Path::new("/tmp/x.env");
         for args in [

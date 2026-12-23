@@ -49,6 +49,10 @@
 //! takes writes. Both run the `nats` CLI from a one-shot
 //! [`NATS_HELPER_IMAGE`](crate::NATS_HELPER_IMAGE) container on the NATS container's network, with
 //! an optional [`NATS_PASSWORD_ENV`](crate::NATS_PASSWORD_ENV) secret env var.
+//! [`TemplatedExecId::NatsLeafConfigWrite`] runs on the host like the auth config write: it
+//! writes the leafnode / `JetStream` domain config a cross-cell NATS setup needs (a leafnode
+//! listener on the primary cell's cluster, or a remote on the standalone peer-cell server) into
+//! the dir the NATS container bind-mounts.
 //! [`TemplatedExecId::PgReplicationLag`] and [`TemplatedExecId::RedisReplicationLag`] read a
 //! member's replication lag and return parsed fields, `lag_secs` among them, in the response
 //! payload.
@@ -285,6 +289,39 @@
 //! let _ = (mirror, writable);
 //! ```
 //!
+//! Write the leafnode config for a primary-cell NATS member (listener) and for a standalone
+//! peer-cell server that dials it, each into its own bind-mounted dir:
+//!
+//! ```no_run
+//! use parton::{NatsLeafParam, TemplatedExecId, TemplatedExecParams, TemplatedExecSpec};
+//!
+//! let hub = TemplatedExecSpec {
+//!     template: TemplatedExecId::NatsLeafConfigWrite,
+//!     params: TemplatedExecParams {
+//!         config_dir: "/var/lib/nucleus/stack-1/m0/nats-leaf".into(),
+//!         nats_leaf: Some(NatsLeafParam {
+//!             domain: "hub".into(),
+//!             listen_port: 7422,
+//!             ..Default::default()
+//!         }),
+//!         ..Default::default()
+//!     },
+//! };
+//! let peer = TemplatedExecSpec {
+//!     template: TemplatedExecId::NatsLeafConfigWrite,
+//!     params: TemplatedExecParams {
+//!         config_dir: "/var/lib/nucleus/stack-1/m3/nats-leaf".into(),
+//!         nats_leaf: Some(NatsLeafParam {
+//!             domain: "peer-3".into(),
+//!             remotes: vec!["nats-leaf://10.0.0.8:31422".into()],
+//!             ..Default::default()
+//!         }),
+//!         ..Default::default()
+//!     },
+//! };
+//! let _ = (hub, peer);
+//! ```
+//!
 //! Read a Postgres standby's lag; the payload's `lag_secs` is a number, or `null` on a primary:
 //!
 //! ```no_run
@@ -304,6 +341,7 @@ mod credential_rotate;
 mod mongodb_rs;
 mod mongodb_sharded;
 mod nats_auth_config;
+mod nats_leaf_config;
 mod nats_stream_mirror;
 mod object_transfer;
 mod postgres_bulk_copy;
@@ -326,6 +364,7 @@ use credential_rotate::{rotation_exec_argv, validate_rotation_secret_env, Rotati
 use mongodb_rs::mongodb_templated_exec_argv;
 use mongodb_sharded::mongodb_sharded_templated_exec_argv;
 use nats_auth_config::write_nats_auth_config;
+use nats_leaf_config::write_nats_leaf_config;
 use nats_stream_mirror::{run_nats_stream_mirror_add, run_nats_stream_mirror_remove};
 use object_transfer::{HttpObjectTransfer, ObjectTransfer};
 use postgres_bulk_copy::run_pg_shard_bulk_copy;
@@ -367,26 +406,12 @@ pub(crate) fn run_templated_exec_with_transfer(
         "templated_exec starting"
     );
 
-    let (success, message, payload_extra) = if template == TemplatedExecId::NatsAuthConfigWrite {
-        // Host-side write: the password goes straight to bcrypt, never to an env file.
-        run_nats_auth_config_write(request, &params)?
-    } else {
-        // Only rotation and standby templates get past the allowlist with secret env; the file is removed on drop.
-        let env_file = if request.secret_env_vars.is_empty() {
-            None
-        } else {
-            Some(RotationEnvFile::write(request)?)
-        };
-        let dispatched = dispatch_templated_exec(
-            container_ref,
-            template,
-            &params,
-            env_file.as_ref().map(RotationEnvFile::path),
-            runner,
-            transfer,
-        );
-        drop(env_file);
-        dispatched?
+    let (success, message, payload_extra) = match template {
+        // Host-side writes: the password goes straight to bcrypt, never to an env file.
+        TemplatedExecId::NatsAuthConfigWrite => run_nats_auth_config_write(request, &params)?,
+        // Host-side write from validated params only; takes no secret env.
+        TemplatedExecId::NatsLeafConfigWrite => run_nats_leaf_config_write(&params)?,
+        _ => run_in_container(request, template, &params, runner, transfer)?,
     };
 
     if success {
@@ -432,6 +457,51 @@ fn run_nats_auth_config_write(
         "nats_auth_config_write ok",
         serde_json::json!({
             "template": TemplatedExecId::NatsAuthConfigWrite.as_str(),
+            "outcome": outcome.as_str(),
+        }),
+    ))
+}
+
+/// Every template but the host-side config writes: dispatch through docker.
+fn run_in_container(
+    request: &ContainerActionRequest,
+    template: TemplatedExecId,
+    params: &ValidatedTemplatedExecParams,
+    runner: &dyn DockerCliRunner,
+    transfer: &dyn ObjectTransfer,
+) -> anyhow::Result<(bool, &'static str, serde_json::Value)> {
+    // Only rotation and standby templates get past the allowlist with secret env; the file is removed on drop.
+    let env_file = if request.secret_env_vars.is_empty() {
+        None
+    } else {
+        Some(RotationEnvFile::write(request)?)
+    };
+    let dispatched = dispatch_templated_exec(
+        request.container_ref.trim(),
+        template,
+        params,
+        env_file.as_ref().map(RotationEnvFile::path),
+        runner,
+        transfer,
+    );
+    drop(env_file);
+    dispatched
+}
+
+/// [`TemplatedExecId::NatsLeafConfigWrite`]: write `nats-leaf.conf` on the host.
+fn run_nats_leaf_config_write(
+    params: &ValidatedTemplatedExecParams,
+) -> anyhow::Result<(bool, &'static str, serde_json::Value)> {
+    let leaf = params
+        .nats_leaf
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("nats_leaf_missing"))?;
+    let outcome = write_nats_leaf_config(&params.config_dir, leaf)?;
+    Ok((
+        true,
+        "nats_leaf_config_write ok",
+        serde_json::json!({
+            "template": TemplatedExecId::NatsLeafConfigWrite.as_str(),
             "outcome": outcome.as_str(),
         }),
     ))
@@ -662,6 +732,9 @@ fn dispatch_templated_exec(
         TemplatedExecId::NatsAuthConfigWrite => {
             anyhow::bail!("nats_auth_config_write runs on the host, not through docker")
         }
+        TemplatedExecId::NatsLeafConfigWrite => {
+            anyhow::bail!("nats_leaf_config_write runs on the host, not through docker")
+        }
         TemplatedExecId::PgShardBulkCopy => {
             let (success, message, output) = run_pg_shard_bulk_copy(container_ref, params, runner)?;
             (
@@ -705,6 +778,10 @@ mod credential_rotate_tests;
 #[cfg(test)]
 #[path = "nats_auth_config_exec_tests.rs"]
 mod nats_auth_config_exec_tests;
+
+#[cfg(test)]
+#[path = "nats_leaf_config_tests.rs"]
+mod nats_leaf_config_tests;
 
 #[cfg(test)]
 #[path = "shard_tests.rs"]

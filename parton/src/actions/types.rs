@@ -319,6 +319,16 @@ pub enum TemplatedExecId {
     /// `sync_in_progress`, `repl_offset` and `lag_secs`. Redis has no "seconds behind" figure, so
     /// `lag_secs` is `master_last_io_seconds_ago` while the link is up and `null` otherwise.
     RedisReplicationLag,
+    /// Write a NATS leafnode / `JetStream` domain config into a host dir the container bind-mounts.
+    ///
+    /// Runs on the host, not in the container (the NATS image is scratch). `config_dir` must be
+    /// `/var/lib/nucleus/<stack>/<member>/nats-leaf`, and absolute host writes need
+    /// `PARTON_ALLOW_HOST_MOUNTS=1`, the same opt-in the bind mount itself needs. Writes
+    /// `nats-leaf.conf` from [`TemplatedExecParams::nats_leaf`]: the server's `JetStream` domain
+    /// plus either a leafnode listener (the primary cell's cluster) or leafnode remotes (a
+    /// standalone peer-cell server dialing that cluster). Replaces the file atomically when its
+    /// content changed; takes no secret env.
+    NatsLeafConfigWrite,
 }
 
 /// Secret env var carrying the password an engine should accept after a rotation template.
@@ -402,6 +412,7 @@ impl TemplatedExecId {
             Self::NatsStreamMirrorRemove => "nats_stream_mirror_remove",
             Self::PgReplicationLag => "pg_replication_lag",
             Self::RedisReplicationLag => "redis_replication_lag",
+            Self::NatsLeafConfigWrite => "nats_leaf_config_write",
         }
     }
 
@@ -498,6 +509,12 @@ impl TemplatedExecId {
             self,
             Self::NatsStreamMirrorAdd | Self::NatsStreamMirrorRemove
         )
+    }
+
+    /// Whether [`TemplatedExecParams`] must include [`TemplatedExecParams::nats_leaf`].
+    #[must_use]
+    pub fn requires_nats_leaf(self) -> bool {
+        matches!(self, Self::NatsLeafConfigWrite)
     }
 
     /// Whether `user` carries a Mongo replica-set / shard name (restricted charset).
@@ -745,6 +762,71 @@ fn nats_subject_allowed(subject: &str) -> bool {
     })
 }
 
+/// Max leafnode remote URLs [`NatsLeafParam::remotes`] accepts.
+pub const NATS_LEAF_MAX_REMOTES: usize = 8;
+
+/// Leafnode settings for [`TemplatedExecId::NatsLeafConfigWrite`].
+///
+/// Set exactly one of `listen_port` (a server in the primary cell's cluster that accepts
+/// leafnode connections) and `remotes` (a standalone peer-cell server that dials that cluster).
+/// `domain` is the server's `JetStream` domain, `[A-Za-z0-9_-]` and at most 64 characters; a
+/// peer mirrors with `external.api = $JS.<hub domain>.API`. `remotes` are
+/// `nats-leaf://host:port` or `nats://host:port` with a plain host name or IPv4 address.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NatsLeafParam {
+    /// `JetStream` domain of this server.
+    pub domain: String,
+    /// Leafnode listen port (hub mode); `0` when this server dials out instead.
+    #[serde(default)]
+    pub listen_port: u16,
+    /// Leafnode remote URLs (peer mode); empty in hub mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<String>,
+}
+
+impl NatsLeafParam {
+    fn validate(&self) -> anyhow::Result<Self> {
+        let domain = self.domain.trim();
+        if !nats_name_allowed(domain) {
+            anyhow::bail!("nats_leaf_invalid");
+        }
+        let remotes: Vec<String> = self.remotes.iter().map(|r| r.trim().to_string()).collect();
+        let hub = self.listen_port != 0;
+        let peer = !remotes.is_empty();
+        if hub == peer
+            || remotes.len() > NATS_LEAF_MAX_REMOTES
+            || !remotes.iter().all(|r| nats_leaf_remote_allowed(r))
+        {
+            anyhow::bail!("nats_leaf_invalid");
+        }
+        Ok(Self {
+            domain: domain.to_string(),
+            listen_port: self.listen_port,
+            remotes,
+        })
+    }
+}
+
+/// `nats-leaf://host:port` or `nats://host:port`; host `[A-Za-z0-9.-]`, port `1..=65535`.
+fn nats_leaf_remote_allowed(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("nats-leaf://")
+        .or_else(|| url.strip_prefix("nats://"))
+    else {
+        return false;
+    };
+    let Some((host, port)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-'])
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
 /// Typed parameters for standby / Redis / CLUSTER templates.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TemplatedExecParams {
@@ -783,7 +865,8 @@ pub struct TemplatedExecParams {
     /// Key range for the shard range templates (copy, digest, fence, source delete).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_range: Option<ShardKeyRangeParam>,
-    /// Host dir [`TemplatedExecId::NatsAuthConfigWrite`] writes `nats-auth.conf` into.
+    /// Host dir [`TemplatedExecId::NatsAuthConfigWrite`] writes `nats-auth.conf` into, or
+    /// [`TemplatedExecId::NatsLeafConfigWrite`] writes `nats-leaf.conf` into.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub config_dir: String,
     /// Member priority and votes for the Mongo add-member / reconfig-member templates.
@@ -792,6 +875,9 @@ pub struct TemplatedExecParams {
     /// Stream names for the NATS mirror templates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nats_stream: Option<NatsStreamParam>,
+    /// Leafnode / domain settings for [`TemplatedExecId::NatsLeafConfigWrite`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_leaf: Option<NatsLeafParam>,
 }
 
 impl TemplatedExecParams {
@@ -803,7 +889,8 @@ impl TemplatedExecParams {
     /// `cluster_node_id_empty` / `cluster_node_id_invalid` / `slot_range_invalid` /
     /// `object_url_empty` / `object_url_invalid` / `expected_sha256_invalid` /
     /// `mongo_member_missing` / `mongo_member_invalid` / `nats_stream_missing` /
-    /// `nats_stream_invalid` / `nats_subjects_invalid`.
+    /// `nats_stream_invalid` / `nats_subjects_invalid` / `nats_leaf_missing` /
+    /// `nats_leaf_invalid` / `config_dir_empty` / `config_dir_invalid`.
     pub fn validate_for(
         &self,
         template: TemplatedExecId,
@@ -856,6 +943,15 @@ impl TemplatedExecParams {
         } else {
             None
         };
+        let nats_leaf = if template.requires_nats_leaf() {
+            let leaf = self
+                .nats_leaf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("nats_leaf_missing"))?;
+            Some(leaf.validate()?)
+        } else {
+            None
+        };
 
         // Testing Postgres promote, logical dump / restore and the Postgres shard templates: same
         // default user as standby (`nucleus`); allow override.
@@ -891,18 +987,21 @@ impl TemplatedExecParams {
             config_dir,
             mongo_member,
             nats_stream,
+            nats_leaf,
         })
     }
 
     fn validate_config_dir(&self, template: TemplatedExecId) -> anyhow::Result<String> {
-        if !matches!(template, TemplatedExecId::NatsAuthConfigWrite) {
-            return Ok(String::new());
-        }
+        let last = match template {
+            TemplatedExecId::NatsAuthConfigWrite => NATS_AUTH_CONFIG_DIR_NAME,
+            TemplatedExecId::NatsLeafConfigWrite => NATS_LEAF_CONFIG_DIR_NAME,
+            _ => return Ok(String::new()),
+        };
         let dir = self.config_dir.trim();
         if dir.is_empty() {
             anyhow::bail!("config_dir_empty");
         }
-        if !nats_auth_config_dir_allowed(dir) {
+        if !nats_config_dir_allowed(dir, last) {
             anyhow::bail!("config_dir_invalid");
         }
         Ok(dir.to_string())
@@ -1143,25 +1242,36 @@ pub struct ValidatedTemplatedExecParams {
     pub expected_sha256: String,
     /// Validated shard table and key range (shard templates only).
     pub shard: Option<ValidatedShardTarget>,
-    /// Validated NATS auth config dir (empty when unused).
+    /// Validated NATS auth or leaf config dir (empty when unused).
     pub config_dir: String,
     /// Validated member settings (Mongo add-member / reconfig-member only).
     pub mongo_member: Option<MongoMemberParam>,
     /// Validated stream names, `source` defaulted (NATS mirror templates only).
     pub nats_stream: Option<NatsStreamParam>,
+    /// Validated leafnode settings (NATS leaf config write only).
+    pub nats_leaf: Option<NatsLeafParam>,
 }
 
-/// Host root every [`TemplatedExecId::NatsAuthConfigWrite`] `config_dir` sits under.
+/// Host root every NATS config-write `config_dir` sits under.
 pub(crate) const NATS_AUTH_CONFIG_ROOT: &str = "/var/lib/nucleus";
 
 /// Last path segment of a NATS auth config dir.
 pub(crate) const NATS_AUTH_CONFIG_DIR_NAME: &str = "nats-auth";
 
+/// Last path segment of a NATS leaf config dir.
+pub(crate) const NATS_LEAF_CONFIG_DIR_NAME: &str = "nats-leaf";
+
 /// `true` only for `/var/lib/nucleus/<seg>/<seg>/nats-auth` with `[A-Za-z0-9_-]` segments.
+#[cfg(test)]
+pub(crate) fn nats_auth_config_dir_allowed(dir: &str) -> bool {
+    nats_config_dir_allowed(dir, NATS_AUTH_CONFIG_DIR_NAME)
+}
+
+/// `true` only for `/var/lib/nucleus/<seg>/<seg>/<last>` with `[A-Za-z0-9_-]` segments.
 ///
 /// That shape is the whole carve-out for host writes: no `.` / `..`, no other root, no extra
 /// depth, and the file name is fixed by the template.
-pub(crate) fn nats_auth_config_dir_allowed(dir: &str) -> bool {
+pub(crate) fn nats_config_dir_allowed(dir: &str, last_segment: &str) -> bool {
     let Some(rest) = dir
         .strip_prefix(NATS_AUTH_CONFIG_ROOT)
         .and_then(|r| r.strip_prefix('/'))
@@ -1178,7 +1288,7 @@ pub(crate) fn nats_auth_config_dir_allowed(dir: &str) -> bool {
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     };
-    seg_ok(stack) && seg_ok(member) && *last == NATS_AUTH_CONFIG_DIR_NAME
+    seg_ok(stack) && seg_ok(member) && *last == last_segment
 }
 
 fn templated_host_allowed(host: &str) -> bool {

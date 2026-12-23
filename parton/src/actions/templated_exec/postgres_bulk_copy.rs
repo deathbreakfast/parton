@@ -154,6 +154,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = psql_peer_argv("pg-src", &p, CREATE_TABLE_SQL);
         assert_eq!(args[0], "exec");
@@ -180,6 +181,7 @@ mod tests {
             config_dir: String::new(),
             mongo_member: None,
             nats_stream: None,
+            nats_leaf: None,
         };
         let args = psql_local_argv("pg-src", &p, CREATE_TABLE_SQL);
         assert!(!args.iter().any(|a| a == "-h"));
